@@ -12,15 +12,17 @@ use crate::application::safety_lock::{
 };
 use crate::domain::date::IsoDate;
 use crate::domain::gap_guard::{
-    evaluate_open_gap_and_collar, format_fractional_qty_6dp, format_limit_price_2dp, GapDecision,
-    QuoteSnapshot,
+    clamp_buy_limit_qty_1e8, evaluate_open_gap_and_collar, format_fractional_qty_6dp,
+    format_limit_price_2dp, GapDecision, QuoteSnapshot,
 };
-use crate::domain::ledger::{to_1e8_round_half_even, PortfolioLedger, PositionState};
+use crate::domain::ledger::{to_1e8_round_half_even, PortfolioLedger};
 use crate::domain::ptp_guard::validate_universe_no_ptp;
 use crate::domain::rebalancer::{plan_rebalance_orders, PlannedOrder, RebalanceParams};
 use crate::domain::strategy::compute_tsmom_rp_signals;
 use crate::domain::total_return::compute_causal_total_return;
-use crate::domain::types::{DomainError, OrderType, Side, StrategyConfig, UniverseProfile};
+use crate::domain::types::{
+    DomainError, OrderType, Side, StrategyConfig, UniverseProfile, SCALE_1E8,
+};
 use crate::domain::yang_zhang::compute_yang_zhang_components;
 use crate::ports::{
     AuditLedgerEntry, BrokerOrder, BrokerPort, LimitOrderRequest, MarketDataPort, MarketSeries,
@@ -44,6 +46,11 @@ pub enum AppError {
 
     #[error("broker precondition failed: {detail}")]
     BrokerPrecondition { detail: String },
+
+    #[error(
+        "UNTRACKED_BROKER_POSITIONS: broker holds {count} open position(s) ({symbols:?}) without persisted state"
+    )]
+    UntrackedBrokerPositions { count: usize, symbols: Vec<String> },
 
     #[error("execution halted for manual review on {symbol}: {reason}")]
     HaltedForManualReview { symbol: String, reason: String },
@@ -178,6 +185,13 @@ fn is_terminal_order_status(status: &str) -> bool {
     )
 }
 
+fn is_canceled_or_rejected_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "canceled" | "cancelled" | "expired" | "rejected"
+    )
+}
+
 fn bootstrap_ledger_from_broker(
     broker: &dyn BrokerPort,
     today_str: &str,
@@ -185,44 +199,20 @@ fn bootstrap_ledger_from_broker(
 ) -> Result<PortfolioLedger, AppError> {
     let acct = broker.get_account()?;
     let positions = broker.list_positions()?;
-    let cash_1e8 = to_1e8_round_half_even(acct.cash_usd)?;
-    if cash_1e8 < 0 {
-        return Err(AppError::BrokerPrecondition {
-            detail: format!("negative broker cash balance: {}", acct.cash_usd),
+    if !positions.is_empty() {
+        let symbols: Vec<String> = positions.iter().map(|p| p.symbol.clone()).collect();
+        return Err(AppError::UntrackedBrokerPositions {
+            count: positions.len(),
+            symbols,
         });
     }
-
-    let mut pos_map = BTreeMap::new();
-    let mut total_basis_1e8 = 0_i128;
-    for bp in positions {
-        let qty_1e8 = to_1e8_round_half_even(bp.qty)?;
-        if qty_1e8 <= 0 {
-            continue;
-        }
-        let basis_1e8 = to_1e8_round_half_even(bp.cost_basis_usd)?;
-        total_basis_1e8 = total_basis_1e8.checked_add(basis_1e8).ok_or_else(|| {
-            DomainError::ArithmeticOverflow {
-                context: "bootstrap_ledger_from_broker total_basis".to_string(),
-            }
-        })?;
-        pos_map.insert(
-            bp.symbol.trim().to_ascii_uppercase(),
-            PositionState {
-                qty_1e8,
-                cost_basis_1e8: basis_1e8,
-                unsettled_lock_until_date: None,
-            },
-        );
+    let cash_1e8 = acct.cash_1e8()?;
+    if cash_1e8 <= 0 {
+        return Err(AppError::BrokerPrecondition {
+            detail: format!("non-positive broker cash balance: {}", acct.cash_usd),
+        });
     }
-
-    let initial_capital_1e8 = cash_1e8.checked_add(total_basis_1e8).ok_or_else(|| {
-        DomainError::ArithmeticOverflow {
-            context: "bootstrap_ledger_from_broker initial_capital".to_string(),
-        }
-    })?;
-    let mut ledger = PortfolioLedger::new(initial_capital_1e8)?;
-    ledger.cash_settled_1e8 = cash_1e8;
-    ledger.positions = pos_map;
+    let mut ledger = PortfolioLedger::new(cash_1e8)?;
     let _ = ledger.assert_zero_drift(today_str, prices_1e8)?;
     Ok(ledger)
 }
@@ -258,7 +248,10 @@ pub fn run_cycle(
     // 1. Hard Anti-PTP barrier
     validate_universe_no_ptp(&all_tickers)?;
 
-    // 2. Multi-layer safety lock & DRAIN_MODE kill-switch check
+    // 2. Load persisted state & enforce multi-layer safety lock (including 30d --paper burn-in)
+    let persisted = state_store.load_state()?;
+    let existing_first_paper = persisted.as_ref().and_then(|st| st.first_paper_run_date);
+
     let drain_active = state_store.drain_lock_exists()?;
     let lock_ctx = LiveLockContext {
         mode: options.mode,
@@ -267,6 +260,8 @@ pub fn run_cycle(
         live_unlock_file_present: options.live_unlock_file_present,
         drain_mode_active: drain_active,
         alpaca_base_url: options.alpaca_base_url.clone(),
+        first_paper_run_date: existing_first_paper,
+        today_ny: options.today_ny,
     };
     verify_live_safety_lock(&lock_ctx)?;
 
@@ -274,9 +269,7 @@ pub fn run_cycle(
     let ym = options.today_ny.year_month();
     let run_id = format!("CYCLE-{ym}-{}", options.mode.as_str());
 
-    let persisted = state_store.load_state()?;
-
-    // 3. Broker calendar, monthly idempotency, account & fractional-asset preconditions
+    // 3. Real NYSE clock guard (/v2/clock), calendar, monthly idempotency, account & asset preconditions
     let mut calendar: Vec<TradingCalendarDay> = Vec::new();
     let active_broker = if options.mode == RunMode::DryRun {
         None
@@ -284,6 +277,24 @@ pub fn run_cycle(
         let b = broker.ok_or_else(|| AppError::BrokerPrecondition {
             detail: format!("mode {} requires a configured BrokerPort", options.mode.as_str()),
         })?;
+
+        // Real NYSE session guard via GET /v2/clock (resolves winter EST 13:31 UTC = 08:31 EST cleanly)
+        let clock = b.get_clock()?;
+        if !clock.is_open {
+            return Ok(CycleOutcome {
+                executed: false,
+                skipped_reason: Some("MARKET_CLOSED_PRE_OR_POST_SESSION".to_string()),
+                signal_date: None,
+                exec_date: today_str,
+                target_weights: BTreeMap::new(),
+                cash_weight: 0.0,
+                planned_orders: Vec::new(),
+                submitted_orders: Vec::new(),
+                halted_symbols: Vec::new(),
+                drift_1e8: 0,
+            });
+        }
+
         let month_start = format!("{ym}-01");
         let month_end = options.today_ny.add_days(35)?.format();
         calendar = b.get_calendar(&month_start, &month_end)?;
@@ -340,6 +351,21 @@ pub fn run_cycle(
                     acct.status, acct.trading_blocked, acct.account_blocked
                 ),
             });
+        }
+
+        // Cold-start fail-closed guard: never overwrite untracked broker positions when state.json is absent
+        if persisted.is_none() {
+            let existing_positions = b.list_positions()?;
+            if !existing_positions.is_empty() {
+                let symbols: Vec<String> = existing_positions
+                    .iter()
+                    .map(|p| p.symbol.clone())
+                    .collect();
+                return Err(AppError::UntrackedBrokerPositions {
+                    count: existing_positions.len(),
+                    symbols,
+                });
+            }
         }
 
         for sym in all_tickers {
@@ -574,6 +600,7 @@ pub fn run_cycle(
         .as_ref()
         .map_or_else(Vec::new, |st| st.submitted_client_order_ids.clone());
     let fee_1e8 = reb_params.commission_1e8;
+    let mut unfilled_buy_hold_1e8: i128 = 0;
 
     for planned in &planned_orders {
         let quote = quotes_map.get(&planned.ticker).ok_or_else(|| {
@@ -627,13 +654,44 @@ pub fn run_cycle(
             }
         };
 
-        let qty_str = format_fractional_qty_6dp(planned.qty_1e8)?;
-        let limit_price_str = format_limit_price_2dp(limit_price_1e8)?;
         let client_order_id = build_client_order_id(&ym, &planned.phase, &planned.ticker);
 
-        let mut broker_order = match b.get_order_by_client_id(&client_order_id)? {
-            Some(existing) => existing,
+        let (mut broker_order, submitted_qty_1e8) = match b.get_order_by_client_id(&client_order_id)? {
+            Some(existing) => {
+                let req_qty_1e8 = to_1e8_round_half_even(existing.qty_requested)?;
+                (existing, req_qty_1e8)
+            }
             None => {
+                let order_qty_1e8 = match planned.side {
+                    Side::Buy => {
+                        let live_acct = b.get_account()?;
+                        let broker_bp_1e8 = live_acct.cash_0x_buying_power_1e8()?;
+                        let ledger_avail_1e8 = ledger
+                            .total_cash_1e8()
+                            .saturating_sub(fee_1e8)
+                            .saturating_sub(unfilled_buy_hold_1e8)
+                            .max(0);
+                        let available_cash_1e8 = broker_bp_1e8.min(ledger_avail_1e8);
+                        let clamped = clamp_buy_limit_qty_1e8(
+                            planned.qty_1e8,
+                            limit_price_1e8,
+                            available_cash_1e8,
+                        )?;
+                        let clamped_notional_1e8 = clamped
+                            .checked_mul(limit_price_1e8)
+                            .ok_or_else(|| DomainError::ArithmeticOverflow {
+                                context: format!("clamped buy notional for {}", planned.ticker),
+                            })?
+                            / SCALE_1E8;
+                        if clamped <= 0 || clamped_notional_1e8 < reb_params.min_order_1e8 {
+                            continue;
+                        }
+                        clamped
+                    }
+                    Side::Sell => planned.qty_1e8,
+                };
+                let qty_str = format_fractional_qty_6dp(order_qty_1e8)?;
+                let limit_price_str = format_limit_price_2dp(limit_price_1e8)?;
                 let req = LimitOrderRequest {
                     symbol: planned.ticker.clone(),
                     side: planned.side,
@@ -643,7 +701,7 @@ pub fn run_cycle(
                     limit_price_str,
                     client_order_id: client_order_id.clone(),
                 };
-                b.submit_limit_order(&req)?
+                (b.submit_limit_order(&req)?, order_qty_1e8)
             }
         };
 
@@ -662,11 +720,13 @@ pub fn run_cycle(
             broker_order = b.get_order(&broker_order.id)?;
         }
 
+        let mut reconciled_filled_1e8: i128 = 0;
         if broker_order.filled_qty > 0.0 {
             if let Some(fill_px) = broker_order.filled_avg_price {
                 let filled_qty_1e8 = to_1e8_round_half_even(broker_order.filled_qty)?;
                 let fill_px_1e8 = to_1e8_round_half_even(fill_px)?;
                 if filled_qty_1e8 > 0 && fill_px_1e8 > 0 {
+                    reconciled_filled_1e8 = filled_qty_1e8;
                     match planned.side {
                         Side::Sell => {
                             let held = ledger
@@ -705,18 +765,37 @@ pub fn run_cycle(
             }
         }
 
+        if planned.side == Side::Buy && !is_canceled_or_rejected_status(&broker_order.status) {
+            let remaining_1e8 = submitted_qty_1e8.saturating_sub(reconciled_filled_1e8);
+            if remaining_1e8 > 0 {
+                let hold_1e8 = remaining_1e8
+                    .checked_mul(limit_price_1e8)
+                    .and_then(|v| v.checked_add(SCALE_1E8 - 1))
+                    .ok_or_else(|| DomainError::ArithmeticOverflow {
+                        context: format!("unfilled buy hold for {}", planned.ticker),
+                    })?
+                    / SCALE_1E8;
+                unfilled_buy_hold_1e8 = unfilled_buy_hold_1e8.saturating_add(hold_1e8);
+            }
+        }
+
         submitted_orders.push(broker_order);
     }
 
     let _ = ledger.assert_zero_drift(&today_str, &prices_1e8)?;
 
     // 8. Atomic state persistence + append-only FNV-1a audit log + operator notification
+    let first_paper_run_date = match (options.mode, existing_first_paper) {
+        (RunMode::Paper, None) => Some(options.today_ny),
+        (_, existing) => existing,
+    };
     let new_state = PersistedState {
         schema_version: "1.0.0".to_string(),
         universe: options.universe,
         last_rebalance_month: Some(ym.clone()),
         last_signal_date: Some(signal_date.clone()),
         last_exec_date: Some(today_str.clone()),
+        first_paper_run_date,
         ledger: ledger.clone(),
         submitted_client_order_ids: submitted_cids,
         last_target_weights: signals.risky_weights.clone(),

@@ -11,7 +11,7 @@ use crate::domain::ptp_guard::validate_no_ptp;
 use crate::domain::types::Side;
 use crate::ports::{
     AccountInfo, ActivityKind, AssetInfo, BrokerOrder, BrokerPort, BrokerPosition,
-    CorporateActivity, LimitOrderRequest, PortError, TradingCalendarDay,
+    CorporateActivity, LimitOrderRequest, MarketClock, PortError, TradingCalendarDay,
 };
 
 /// Default Alpaca Market Data API base URL.
@@ -333,16 +333,42 @@ fn parse_rfc3339_to_unix_secs(ts: &str) -> Result<i64, PortError> {
 }
 
 impl BrokerPort for AlpacaBrokerClient {
+    fn get_clock(&self) -> Result<MarketClock, PortError> {
+        let url = format!("{}/v2/clock", self.trading_base_url);
+        let v = self.get_json(&url, "Alpaca::get_clock")?;
+        let is_open = v
+            .get("is_open")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| PortError::Serialization {
+                context: "Alpaca::get_clock".to_string(),
+                message: "missing or non-boolean field 'is_open'".to_string(),
+            })?;
+        Ok(MarketClock {
+            is_open,
+            timestamp_utc: parse_str_field(&v, "timestamp"),
+            next_open_utc: parse_str_field(&v, "next_open"),
+            next_close_utc: parse_str_field(&v, "next_close"),
+        })
+    }
+
     fn get_account(&self) -> Result<AccountInfo, PortError> {
         let url = format!("{}/v2/account", self.trading_base_url);
         let v = self.get_json(&url, "Alpaca::get_account")?;
+        let cash_usd = parse_f64_req(&v, "cash", "Alpaca::get_account")?;
+        let non_marginable_buying_power_usd = parse_f64_req(
+            &v,
+            "non_marginable_buying_power",
+            "Alpaca::get_account",
+        )?;
+        // Strict Cash 0x isolation: NEVER read leveraged `buying_power` (2x/4x margin).
+        let cash_0x_bp_usd = cash_usd.min(non_marginable_buying_power_usd).max(0.0);
         Ok(AccountInfo {
             account_id: parse_str_field(&v, "id"),
             status: parse_str_field(&v, "status"),
             currency: parse_str_field(&v, "currency"),
-            cash_usd: parse_f64_req(&v, "cash", "Alpaca::get_account")?,
+            cash_usd,
             equity_usd: parse_f64_req(&v, "equity", "Alpaca::get_account")?,
-            buying_power_usd: parse_f64_opt(v.get("buying_power")).unwrap_or(0.0),
+            buying_power_usd: cash_0x_bp_usd,
             pattern_day_trader: v
                 .get("pattern_day_trader")
                 .and_then(serde_json::Value::as_bool)
@@ -355,10 +381,7 @@ impl BrokerPort for AlpacaBrokerClient {
                 .get("account_blocked")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
-            non_marginable_buying_power_usd: parse_f64_opt(
-                v.get("non_marginable_buying_power"),
-            )
-            .unwrap_or(0.0),
+            non_marginable_buying_power_usd,
         })
     }
 

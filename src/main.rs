@@ -189,7 +189,7 @@ fn run_health(universe: UniverseProfile) -> Result<(), AppError> {
     println!("Binary Version: {PKG_VERSION}");
     println!("Binary SHA256: {exe_sha}");
     println!(
-        "Strategy Params: A1_4P_TSMOM_RP | horizons={:?} | weights={:?} | yz={}d(floor={:.2}) | sigma_tgt={:.2} | phi={:.2} | deadband={:.2} | reserve={}bps | w_max_core={:.2} | w_max_ibit={:.2} | collar={}bps | ibit_gap_halt={:.1}%",
+        "Strategy Params: A1_4P_TSMOM_RP | horizons={:?} | weights={:?} | yz={}d(floor={:.2}) | sigma_tgt={:.2} | phi={:.2} | deadband={:.2} | reserve={}bps | w_max_core={:.2} | w_max_ibit={:.2} | collar={}bps(cash={}bps) | ibit_gap_halt={:.1}%",
         cfg.horizons,
         cfg.horizon_weights,
         cfg.yz_window,
@@ -201,6 +201,7 @@ fn run_health(universe: UniverseProfile) -> Result<(), AppError> {
         cfg.w_max_core,
         cfg.w_max_ibit,
         cfg.collar_bps,
+        cfg.cash_collar_bps,
         cfg.ibit_gap_halt_pct * 100.0
     );
     let risky = universe.risky_tickers();
@@ -225,13 +226,30 @@ fn run_health(universe: UniverseProfile) -> Result<(), AppError> {
                 .unwrap_or_else(|| DEFAULT_ALPACA_DATA_BASE_URL.to_string());
             let client = AlpacaBrokerClient::new(RunMode::Health, base_url, data_url, k, s)?;
             let acct = client.get_account()?;
+            let clock = client.get_clock()?;
             println!(
-                "ALPACA_CREDS=OK | endpoint={} | status={} | equity_usd={:.2} | cash_usd={:.2}",
+                "ALPACA_CREDS=OK | endpoint={} | status={} | equity_usd={:.2}",
                 client.trading_base_url(),
                 acct.status,
-                acct.equity_usd,
-                acct.cash_usd
+                acct.equity_usd
             );
+            println!(
+                "NYSE_CLOCK: is_open={} | timestamp_utc={} | next_open_utc={} | next_close_utc={}",
+                clock.is_open, clock.timestamp_utc, clock.next_open_utc, clock.next_close_utc
+            );
+            println!("ACCOUNT_CASH: {:.2}", acct.cash_usd);
+            println!(
+                "NON_MARGINABLE_BP: {:.2}",
+                acct.non_marginable_buying_power_usd
+            );
+            println!("Universe Asset Eligibility ({}):", universe.as_str());
+            for sym in universe.all_tickers() {
+                let asset = client.get_asset(sym)?;
+                println!(
+                    "  {:<5} | status={:<8} | tradable={:<5} | fractionable={}",
+                    asset.symbol, asset.status, asset.tradable, asset.fractionable
+                );
+            }
         }
         _ => {
             println!("ALPACA_CREDS=NOT_CONFIGURED");
@@ -281,9 +299,14 @@ fn run_engine_cycle(args: &CliArgs) -> Result<(), AppError> {
     let drain_active = state_store
         .drain_lock_exists()
         .map_err(AppError::Port)?;
+    let today_ny = today_ny_iso()?;
 
     // Fail-fast safety lock before touching credentials or network
     if matches!(args.mode, RunMode::Paper | RunMode::Live) {
+        let first_paper_run_date = state_store
+            .load_state()
+            .map_err(AppError::Port)?
+            .and_then(|st| st.first_paper_run_date);
         let lock_ctx = LiveLockContext {
             mode: args.mode,
             confirm_live_capital_flag: args.confirm_live_capital,
@@ -291,6 +314,8 @@ fn run_engine_cycle(args: &CliArgs) -> Result<(), AppError> {
             live_unlock_file_present: live_unlock_present,
             drain_mode_active: drain_active,
             alpaca_base_url: alpaca_base_url.clone(),
+            first_paper_run_date,
+            today_ny,
         };
         verify_live_safety_lock(&lock_ctx)?;
     }
@@ -339,7 +364,7 @@ fn run_engine_cycle(args: &CliArgs) -> Result<(), AppError> {
         mode: args.mode,
         universe: args.universe,
         config: StrategyConfig::default(),
-        today_ny: today_ny_iso()?,
+        today_ny,
         force_cycle_for_paper_test: args.force_cycle_for_paper_test,
         confirm_live_capital: args.confirm_live_capital,
         env_allow_live_trading: env_allow_live,

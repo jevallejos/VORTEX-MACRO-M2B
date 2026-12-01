@@ -41,7 +41,10 @@ use vortex_macro_m2b::domain::ptp_guard::{
 use vortex_macro_m2b::domain::types::{
     DomainError, OrderType, RawBar, Side, StrategyConfig, UniverseProfile,
 };
-use vortex_macro_m2b::ports::{MarketSeries, StateStorePort, TradingCalendarDay};
+use vortex_macro_m2b::ports::{
+    BrokerPort, BrokerPosition, LimitOrderRequest, MarketClock, MarketSeries, PortError,
+    StateStorePort, TradingCalendarDay,
+};
 
 #[test]
 fn chaos_ibit_weekend_gap_minus_20_39_pct_halts_execution() -> Result<(), Box<dyn Error>> {
@@ -292,6 +295,16 @@ fn chaos_double_safety_lock_live_mode() {
         live_unlock_file_present: true,
         drain_mode_active: false,
         alpaca_base_url: LIVE_ALPACA_BASE_URL.to_owned(),
+        first_paper_run_date: Some(IsoDate {
+            year: 2026,
+            month: 3,
+            day: 1,
+        }),
+        today_ny: IsoDate {
+            year: 2026,
+            month: 4,
+            day: 1,
+        },
     };
     assert!(
         verify_live_safety_lock(&valid_live).is_ok(),
@@ -312,6 +325,12 @@ fn chaos_double_safety_lock_live_mode() {
         live_unlock_file_present: false,
         drain_mode_active: true,
         alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
+        first_paper_run_date: None,
+        today_ny: IsoDate {
+            year: 2026,
+            month: 4,
+            day: 1,
+        },
     };
     assert_eq!(
         verify_live_safety_lock(&drain_paper),
@@ -779,6 +798,488 @@ fn chaos_secret_redaction() {
             && sanitized.contains("status=503"),
         "Non-secret diagnostic text must remain readable with [REDACTED]: {sanitized}"
     );
+}
+
+#[test]
+fn chaos_buy_limit_collar_never_exceeds_cash_buying_power() -> Result<(), Box<dyn Error>> {
+    // All 4 risky pillars have negative momentum -> 100% defensive deployment into SGOV
+    let defensive_specs = [
+        ("VOO", 420.0, -0.0006),
+        ("TLT", 95.0, -0.0005),
+        ("GLDM", 42.0, -0.0006),
+        ("IBIT", 35.0, -0.0010),
+        ("SGOV", 100.0, 0.00018),
+    ];
+
+    // --- Subcase A: Exact $2,000.00 Cash 0x deployment into 100% SGOV with 15 bps cash collar ---
+    let (broker, market, exec_date) = build_e2e_fixtures(defensive_specs, 1.001)?;
+    let mut acct = broker.get_account()?;
+    acct.cash_usd = 2_000.00;
+    acct.equity_usd = 2_000.00;
+    acct.non_marginable_buying_power_usd = 2_000.00;
+    // Deliberately inflate leveraged buying_power to 4x ($8,000) to prove Cash 0x ignores margin
+    acct.buying_power_usd = 8_000.00;
+    broker.set_account(acct)?;
+    broker.set_quote(QuoteSnapshot {
+        symbol: "SGOV".to_owned(),
+        bid: 100.70,
+        ask: 100.71,
+        last_trade: 100.71,
+        quote_age_secs: 4,
+    })?;
+
+    let store = InMemoryStateStore::new();
+    let notifier = RecordingNotifier::new();
+    let opts = CycleOptions {
+        mode: RunMode::Paper,
+        universe: UniverseProfile::LowTer,
+        config: StrategyConfig::default(),
+        today_ny: exec_date,
+        force_cycle_for_paper_test: false,
+        confirm_live_capital: false,
+        env_allow_live_trading: None,
+        live_unlock_file_present: false,
+        alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
+        initial_capital_usd: 2_000.0,
+        poll_max_attempts: 3,
+        poll_interval_ms: 0,
+    };
+
+    let outcome = run_cycle(&opts, Some(&broker), &market, &store, &notifier)?;
+    assert!(
+        outcome.executed,
+        "100% SGOV deployment must execute cleanly: {outcome:?}"
+    );
+    assert_eq!(outcome.drift_1e8, 0, "Ledger drift must be exactly 0");
+    assert!(
+        (outcome.cash_weight - 1.0).abs() < 1e-12,
+        "Expected 100% SGOV cash weight, got {}",
+        outcome.cash_weight
+    );
+
+    let submitted = broker.submitted_requests()?;
+    assert_eq!(
+        submitted.len(),
+        1,
+        "Expected exactly 1 consolidated SGOV order, got {submitted:?}"
+    );
+    assert_eq!(submitted[0].symbol, "SGOV");
+    assert_eq!(submitted[0].side, Side::Buy);
+    // Cash ETF collar is +15 bps: 100.71 * 1.0015 = 100.861065 -> cent-rounded up to $100.87
+    assert_eq!(
+        submitted[0].limit_price_str, "100.87",
+        "SGOV must use 15 bps cash collar ($100.87), not 60 bps ($101.32)"
+    );
+    let qty_a: f64 = submitted[0].qty_str.parse()?;
+    let limit_a: f64 = submitted[0].limit_price_str.parse()?;
+    assert!(
+        qty_a * limit_a <= 2_000.00,
+        "BUY Limit notional {:.6} exceeded $2,000.00 Cash 0x",
+        qty_a * limit_a
+    );
+
+    // --- Subcase B: Prove MockBroker rejects unclamped +60 bps order ($2,005.08 > $2,000.00),
+    //     while run_cycle's hard buying-power clamp trims qty so MockBroker accepts & Drift == 0 ---
+    let (stress_broker, stress_market, stress_date) = build_e2e_fixtures(defensive_specs, 1.001)?;
+    let mut stress_acct = stress_broker.get_account()?;
+    stress_acct.cash_usd = 2_000.00;
+    stress_acct.equity_usd = 2_000.00;
+    stress_acct.non_marginable_buying_power_usd = 2_000.00;
+    stress_acct.buying_power_usd = 8_000.00;
+    stress_broker.set_account(stress_acct)?;
+    stress_broker.set_quote(QuoteSnapshot {
+        symbol: "SGOV".to_owned(),
+        bid: 100.70,
+        ask: 100.71,
+        last_trade: 100.71,
+        quote_age_secs: 4,
+    })?;
+
+    // Direct regression check: unclamped 19.789529 * $101.32 = $2,005.08 MUST fail with insufficient buying power
+    let unclamped_req = LimitOrderRequest {
+        symbol: "SGOV".to_owned(),
+        side: Side::Buy,
+        qty_str: "19.789529".to_owned(),
+        order_type: OrderType::LimitDay,
+        time_in_force: "day".to_owned(),
+        limit_price_str: "101.32".to_owned(),
+        client_order_id: "VORTEX-TEST-UNCLAMPED-SGOV".to_owned(),
+    };
+    let reject_res = stress_broker.submit_limit_order(&unclamped_req);
+    assert!(
+        matches!(
+            reject_res,
+            Err(PortError::Broker(ref msg)) if msg.contains("insufficient buying power")
+        ),
+        "MockBroker must reject unclamped BUY Limit exceeding Cash 0x, got {reject_res:?}"
+    );
+
+    // Now force 60 bps collar on SGOV inside run_cycle -> hard buying-power clamp trims qty cleanly
+    let tight_cfg = StrategyConfig {
+        cash_collar_bps: 60,
+        ..StrategyConfig::default()
+    };
+    let stress_opts = CycleOptions {
+        mode: RunMode::Paper,
+        universe: UniverseProfile::LowTer,
+        config: tight_cfg,
+        today_ny: stress_date,
+        force_cycle_for_paper_test: false,
+        confirm_live_capital: false,
+        env_allow_live_trading: None,
+        live_unlock_file_present: false,
+        alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
+        initial_capital_usd: 2_000.0,
+        poll_max_attempts: 3,
+        poll_interval_ms: 0,
+    };
+    let stress_store = InMemoryStateStore::new();
+    let stress_notifier = RecordingNotifier::new();
+    let stress_outcome = run_cycle(
+        &stress_opts,
+        Some(&stress_broker),
+        &stress_market,
+        &stress_store,
+        &stress_notifier,
+    )?;
+    assert!(stress_outcome.executed);
+    assert_eq!(stress_outcome.drift_1e8, 0);
+    let stress_submitted = stress_broker.submitted_requests()?;
+    assert_eq!(stress_submitted.len(), 1);
+    assert_eq!(stress_submitted[0].limit_price_str, "101.32");
+    let qty_b: f64 = stress_submitted[0].qty_str.parse()?;
+    let limit_b: f64 = stress_submitted[0].limit_price_str.parse()?;
+    assert!(
+        qty_b * limit_b <= 1_999.99 + 1e-9,
+        "Hard buying-power clamp must retain >= $0.01 headroom: {:.6}",
+        qty_b * limit_b
+    );
+
+    // --- Subcase C: Effective ceiling respects min(cash, non_marginable_buying_power) ---
+    let (bp_broker, bp_market, bp_date) = build_e2e_fixtures(defensive_specs, 1.001)?;
+    let mut bp_acct = bp_broker.get_account()?;
+    bp_acct.cash_usd = 2_000.00;
+    bp_acct.equity_usd = 2_000.00;
+    bp_acct.non_marginable_buying_power_usd = 1_200.00;
+    bp_acct.buying_power_usd = 8_000.00;
+    bp_broker.set_account(bp_acct)?;
+    bp_broker.set_quote(QuoteSnapshot {
+        symbol: "SGOV".to_owned(),
+        bid: 100.70,
+        ask: 100.71,
+        last_trade: 100.71,
+        quote_age_secs: 4,
+    })?;
+    let bp_store = InMemoryStateStore::new();
+    let bp_notifier = RecordingNotifier::new();
+    let bp_opts = CycleOptions {
+        today_ny: bp_date,
+        ..opts
+    };
+    let bp_outcome = run_cycle(&bp_opts, Some(&bp_broker), &bp_market, &bp_store, &bp_notifier)?;
+    assert!(bp_outcome.executed);
+    assert_eq!(bp_outcome.drift_1e8, 0);
+    let bp_submitted = bp_broker.submitted_requests()?;
+    assert_eq!(bp_submitted.len(), 1);
+    let qty_c: f64 = bp_submitted[0].qty_str.parse()?;
+    let limit_c: f64 = bp_submitted[0].limit_price_str.parse()?;
+    assert!(
+        qty_c * limit_c <= 1_200.00,
+        "BUY Limit notional {:.6} exceeded non_marginable_buying_power $1,200.00",
+        qty_c * limit_c
+    );
+
+    Ok(())
+}
+
+#[test]
+fn chaos_market_closed_clock_skips_cleanly_in_winter_est() -> Result<(), Box<dyn Error>> {
+    let normal_specs = [
+        ("VOO", 420.0, 0.0008),
+        ("TLT", 95.0, -0.0003),
+        ("GLDM", 42.0, 0.0006),
+        ("IBIT", 35.0, 0.0018),
+        ("SGOV", 100.2, 0.00018),
+    ];
+    let (broker, market, exec_date) = build_e2e_fixtures(normal_specs, 1.002)?;
+
+    // Simulate systemd.timer winter firing at 13:31 UTC = 08:31 EST (NYSE opens 09:30 EST / 14:30 UTC)
+    broker.set_clock(MarketClock {
+        is_open: false,
+        timestamp_utc: "2026-12-01T13:31:00Z".to_owned(),
+        next_open_utc: "2026-12-01T14:30:00Z".to_owned(),
+        next_close_utc: "2026-12-01T21:00:00Z".to_owned(),
+    })?;
+
+    let store = InMemoryStateStore::new();
+    let notifier = RecordingNotifier::new();
+    let opts = CycleOptions {
+        mode: RunMode::Paper,
+        universe: UniverseProfile::LowTer,
+        config: StrategyConfig::default(),
+        today_ny: exec_date,
+        force_cycle_for_paper_test: false,
+        confirm_live_capital: false,
+        env_allow_live_trading: None,
+        live_unlock_file_present: false,
+        alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
+        initial_capital_usd: 2_000.0,
+        poll_max_attempts: 3,
+        poll_interval_ms: 0,
+    };
+
+    let outcome = run_cycle(&opts, Some(&broker), &market, &store, &notifier)?;
+    assert!(!outcome.executed, "Closed market clock must not execute");
+    assert_eq!(
+        outcome.skipped_reason.as_deref(),
+        Some("MARKET_CLOSED_PRE_OR_POST_SESSION"),
+        "Expected exact closed-session status, got {:?}",
+        outcome.skipped_reason
+    );
+    assert_eq!(outcome.drift_1e8, 0);
+    assert!(outcome.submitted_orders.is_empty());
+    assert!(
+        broker.submitted_requests()?.is_empty(),
+        "Closed market clock must submit 0 broker orders"
+    );
+    let alerts = notifier.messages()?;
+    assert!(
+        alerts.iter().all(|(lvl, _)| lvl != "CRITICAL"),
+        "Closed market clock must NOT emit CRITICAL alerts, got {alerts:?}"
+    );
+    assert!(
+        alerts.is_empty(),
+        "Closed market clock should exit cleanly without error alerts, got {alerts:?}"
+    );
+    assert!(
+        store.load_state()?.is_none(),
+        "Closed market skip must NOT mark monthly state completed"
+    );
+
+    // 1 hour later at 14:31 UTC = 09:31 EST, NYSE is open -> cycle executes cleanly
+    broker.set_clock(MarketClock {
+        is_open: true,
+        timestamp_utc: "2026-12-01T14:31:00Z".to_owned(),
+        next_open_utc: "2026-12-02T14:30:00Z".to_owned(),
+        next_close_utc: "2026-12-01T21:00:00Z".to_owned(),
+    })?;
+    let outcome_open = run_cycle(&opts, Some(&broker), &market, &store, &notifier)?;
+    assert!(outcome_open.executed);
+    assert_eq!(outcome_open.drift_1e8, 0);
+    assert!(!broker.submitted_requests()?.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn chaos_cold_start_aborts_on_untracked_broker_positions() -> Result<(), Box<dyn Error>> {
+    let normal_specs = [
+        ("VOO", 420.0, 0.0008),
+        ("TLT", 95.0, -0.0003),
+        ("GLDM", 42.0, 0.0006),
+        ("IBIT", 35.0, 0.0018),
+        ("SGOV", 100.2, 0.00018),
+    ];
+    let (broker, market, exec_date) = build_e2e_fixtures(normal_specs, 1.002)?;
+
+    // Pre-existing broker position with NO persisted state.json
+    broker.set_position(BrokerPosition {
+        symbol: "VOO".to_owned(),
+        qty: 2.5,
+        market_value_usd: 1_250.0,
+        cost_basis_usd: 1_150.0,
+        current_price_usd: 500.0,
+    })?;
+
+    let empty_store = InMemoryStateStore::new();
+    let notifier = RecordingNotifier::new();
+    let opts = CycleOptions {
+        mode: RunMode::Paper,
+        universe: UniverseProfile::LowTer,
+        config: StrategyConfig::default(),
+        today_ny: exec_date,
+        force_cycle_for_paper_test: false,
+        confirm_live_capital: false,
+        env_allow_live_trading: None,
+        live_unlock_file_present: false,
+        alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
+        initial_capital_usd: 2_000.0,
+        poll_max_attempts: 3,
+        poll_interval_ms: 0,
+    };
+
+    let res = run_cycle(&opts, Some(&broker), &market, &empty_store, &notifier);
+    match res {
+        Err(AppError::UntrackedBrokerPositions { count, ref symbols }) => {
+            assert_eq!(count, 1);
+            assert_eq!(symbols, &vec!["VOO".to_owned()]);
+            let msg = format!(
+                "{}",
+                AppError::UntrackedBrokerPositions {
+                    count,
+                    symbols: symbols.clone()
+                }
+            );
+            assert!(
+                msg.contains("UNTRACKED_BROKER_POSITIONS"),
+                "Error message must include UNTRACKED_BROKER_POSITIONS: {msg}"
+            );
+        }
+        other => {
+            return Err(format!(
+                "Expected Err(AppError::UntrackedBrokerPositions), got {other:?}"
+            )
+            .into());
+        }
+    }
+    assert!(
+        broker.submitted_requests()?.is_empty(),
+        "Cold-start abort on untracked positions must submit 0 orders"
+    );
+    assert!(
+        empty_store.load_state()?.is_none(),
+        "Cold-start abort must NOT create or overwrite state.json"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn chaos_live_safety_lock_enforces_30_day_paper_burn_in() -> Result<(), Box<dyn Error>> {
+    let first_paper = IsoDate::parse("2026-04-01")?;
+    let day_29 = first_paper.add_days(29)?;
+    let day_30 = first_paper.add_days(30)?;
+
+    // 1. Direct lock checks with all other 5 keys satisfied
+    let base_live = LiveLockContext {
+        mode: RunMode::Live,
+        confirm_live_capital_flag: true,
+        env_allow_live_trading: Some(LIVE_ENV_CONFIRM_VALUE.to_owned()),
+        live_unlock_file_present: true,
+        drain_mode_active: false,
+        alpaca_base_url: LIVE_ALPACA_BASE_URL.to_owned(),
+        first_paper_run_date: None,
+        today_ny: day_30,
+    };
+    assert_eq!(
+        verify_live_safety_lock(&base_live),
+        Err(SafetyLockError::InsufficientPaperBurnIn {
+            elapsed_days: 0,
+            required_days: 30,
+        }),
+        "Missing first_paper_run_date must be rejected with 0/30 elapsed"
+    );
+
+    let mut ctx_29 = base_live.clone();
+    ctx_29.first_paper_run_date = Some(first_paper);
+    ctx_29.today_ny = day_29;
+    assert_eq!(
+        verify_live_safety_lock(&ctx_29),
+        Err(SafetyLockError::InsufficientPaperBurnIn {
+            elapsed_days: 29,
+            required_days: 30,
+        }),
+        "29 days of --paper burn-in must be rejected"
+    );
+
+    let mut ctx_30 = base_live;
+    ctx_30.first_paper_run_date = Some(first_paper);
+    ctx_30.today_ny = day_30;
+    assert_eq!(
+        verify_live_safety_lock(&ctx_30),
+        Ok(()),
+        "30 days of --paper burn-in + all 5 other keys must unlock --live"
+    );
+
+    // 2. End-to-end persistence check: --paper sets first_paper_run_date once;
+    //    --live rejects at +29d and passes safety lock at +30d.
+    let normal_specs = [
+        ("VOO", 420.0, 0.0008),
+        ("TLT", 95.0, -0.0003),
+        ("GLDM", 42.0, 0.0006),
+        ("IBIT", 35.0, 0.0018),
+        ("SGOV", 100.2, 0.00018),
+    ];
+    let (broker, market, paper_date) = build_e2e_fixtures(normal_specs, 1.002)?;
+    let store = InMemoryStateStore::new();
+    let notifier = RecordingNotifier::new();
+
+    let paper_opts = CycleOptions {
+        mode: RunMode::Paper,
+        universe: UniverseProfile::LowTer,
+        config: StrategyConfig::default(),
+        today_ny: paper_date,
+        force_cycle_for_paper_test: false,
+        confirm_live_capital: false,
+        env_allow_live_trading: None,
+        live_unlock_file_present: false,
+        alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
+        initial_capital_usd: 2_000.0,
+        poll_max_attempts: 3,
+        poll_interval_ms: 0,
+    };
+    let paper_out = run_cycle(&paper_opts, Some(&broker), &market, &store, &notifier)?;
+    assert!(paper_out.executed);
+    let saved = store.load_state()?.ok_or("paper run must persist state")?;
+    assert_eq!(
+        saved.first_paper_run_date,
+        Some(paper_date),
+        "--paper run must stamp first_paper_run_date when previously None"
+    );
+
+    let orders_after_paper = broker.submitted_requests()?.len();
+
+    // Attempt --live at +29 days -> hard-blocked by InsufficientPaperBurnIn with 0 new orders
+    let live_opts_29 = CycleOptions {
+        mode: RunMode::Live,
+        universe: UniverseProfile::LowTer,
+        config: StrategyConfig::default(),
+        today_ny: paper_date.add_days(29)?,
+        force_cycle_for_paper_test: false,
+        confirm_live_capital: true,
+        env_allow_live_trading: Some(LIVE_ENV_CONFIRM_VALUE.to_owned()),
+        live_unlock_file_present: true,
+        alpaca_base_url: LIVE_ALPACA_BASE_URL.to_owned(),
+        initial_capital_usd: 2_000.0,
+        poll_max_attempts: 3,
+        poll_interval_ms: 0,
+    };
+    let live_res_29 = run_cycle(&live_opts_29, Some(&broker), &market, &store, &notifier);
+    assert!(
+        matches!(
+            live_res_29,
+            Err(AppError::SafetyLock(
+                SafetyLockError::InsufficientPaperBurnIn {
+                    elapsed_days: 29,
+                    required_days: 30,
+                }
+            ))
+        ),
+        "Expected InsufficientPaperBurnIn(29/30), got {live_res_29:?}"
+    );
+    assert_eq!(
+        broker.submitted_requests()?.len(),
+        orders_after_paper,
+        "Rejected --live run must submit 0 new orders"
+    );
+
+    // Attempt --live at +30 days with closed clock -> passes all 6 safety locks cleanly
+    broker.set_clock(MarketClock {
+        is_open: false,
+        timestamp_utc: "2026-05-01T13:31:00Z".to_owned(),
+        next_open_utc: "2026-05-01T14:30:00Z".to_owned(),
+        next_close_utc: "2026-05-01T21:00:00Z".to_owned(),
+    })?;
+    let mut live_opts_30 = live_opts_29;
+    live_opts_30.today_ny = paper_date.add_days(30)?;
+    let live_out_30 = run_cycle(&live_opts_30, Some(&broker), &market, &store, &notifier)?;
+    assert_eq!(
+        live_out_30.skipped_reason.as_deref(),
+        Some("MARKET_CLOSED_PRE_OR_POST_SESSION"),
+        "At 30 days elapsed + all 5 other keys, --live must pass safety lock and reach clock guard"
+    );
+
+    Ok(())
 }
 
 /// Strip Rust line (`//`) and nested block (`/* ... */`) comments while respecting

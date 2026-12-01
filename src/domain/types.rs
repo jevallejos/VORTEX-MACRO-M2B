@@ -342,12 +342,18 @@ pub struct StrategyConfig {
     pub wht_rate_equity: f64,
     pub wht_rate_treasury: f64,
     pub collar_bps: i128,
+    #[serde(default = "default_cash_collar_bps")]
+    pub cash_collar_bps: i128,
     pub ibit_gap_halt_pct: f64,
     pub max_quote_spread_bps: f64,
     pub max_quote_age_secs: i64,
     pub min_order_usd: f64,
     pub slip_bps: i128,
     pub commission_usd: f64,
+}
+
+const fn default_cash_collar_bps() -> i128 {
+    15
 }
 
 impl Default for StrategyConfig {
@@ -366,6 +372,7 @@ impl Default for StrategyConfig {
             wht_rate_equity: 0.15,
             wht_rate_treasury: 0.15,
             collar_bps: 60,
+            cash_collar_bps: default_cash_collar_bps(),
             ibit_gap_halt_pct: 0.10,
             max_quote_spread_bps: 50.0,
             max_quote_age_secs: 60,
@@ -396,6 +403,18 @@ impl StrategyConfig {
             self.wht_rate_treasury
         } else {
             self.wht_rate_equity
+        }
+    }
+
+    /// Returns the protective Limit Day collar in basis points for `symbol`
+    /// (`cash_collar_bps` = 15 bps for cash ETFs `SGOV`/`BIL`; `collar_bps` = 60 bps for risky pillars).
+    #[must_use]
+    pub fn collar_bps_for(&self, symbol: &str) -> i128 {
+        let upper = symbol.trim().to_ascii_uppercase();
+        if matches!(upper.as_str(), "SGOV" | "BIL") {
+            self.cash_collar_bps
+        } else {
+            self.collar_bps
         }
     }
 }

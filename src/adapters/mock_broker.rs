@@ -5,16 +5,18 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use crate::domain::gap_guard::QuoteSnapshot;
+use crate::domain::ledger::to_1e8_round_half_even;
 use crate::domain::ptp_guard::validate_no_ptp;
-use crate::domain::types::Side;
+use crate::domain::types::{Side, SCALE_1E8};
 use crate::ports::{
     AccountInfo, AssetInfo, AuditLedgerEntry, BrokerOrder, BrokerPort, BrokerPosition,
-    CorporateActivity, LimitOrderRequest, MarketDataPort, MarketSeries, NotifierPort,
+    CorporateActivity, LimitOrderRequest, MarketClock, MarketDataPort, MarketSeries, NotifierPort,
     PersistedState, PortError, StateStorePort, TradingCalendarDay,
 };
 
 #[derive(Debug)]
 struct MockBrokerInner {
+    clock: MarketClock,
     account: AccountInfo,
     positions: BTreeMap<String, BrokerPosition>,
     assets: BTreeMap<String, AssetInfo>,
@@ -55,6 +57,12 @@ impl MockBroker {
         }
 
         let inner = MockBrokerInner {
+            clock: MarketClock {
+                is_open: true,
+                timestamp_utc: "2026-04-01T13:31:00Z".to_string(),
+                next_open_utc: "2026-04-02T13:30:00Z".to_string(),
+                next_close_utc: "2026-04-01T20:00:00Z".to_string(),
+            },
             account: AccountInfo {
                 account_id: "MOCK-PAPER-001".to_string(),
                 status: "ACTIVE".to_string(),
@@ -90,6 +98,12 @@ impl MockBroker {
             context: context.to_string(),
             message: "mock broker mutex poisoned".to_string(),
         }
+    }
+
+    pub fn set_clock(&self, clock: MarketClock) -> Result<(), PortError> {
+        let mut g = self.inner.lock().map_err(|_| Self::lock_err("set_clock"))?;
+        g.clock = clock;
+        Ok(())
     }
 
     pub fn set_account(&self, account: AccountInfo) -> Result<(), PortError> {
@@ -161,6 +175,11 @@ impl MockBroker {
 }
 
 impl BrokerPort for MockBroker {
+    fn get_clock(&self) -> Result<MarketClock, PortError> {
+        let g = self.inner.lock().map_err(|_| Self::lock_err("get_clock"))?;
+        Ok(g.clock.clone())
+    }
+
     fn get_account(&self) -> Result<AccountInfo, PortError> {
         let g = self.inner.lock().map_err(|_| Self::lock_err("get_account"))?;
         Ok(g.account.clone())
@@ -276,6 +295,27 @@ impl BrokerPort for MockBroker {
             });
         }
 
+        // Strict Alpaca Cash 0x buying-power validation on BUY Limit orders:
+        // Rejects whenever qty * limit_price > min(cash, non_marginable_buying_power).
+        if req.side == Side::Buy {
+            let cash_available_1e8 = g.account.cash_0x_buying_power_1e8()?;
+            let qty_1e8 = to_1e8_round_half_even(qty)?;
+            let limit_px_1e8 = to_1e8_round_half_even(limit_px)?;
+            let required_scaled = qty_1e8.checked_mul(limit_px_1e8).ok_or_else(|| {
+                PortError::Broker("order notional overflow".to_string())
+            })?;
+            let avail_scaled = cash_available_1e8.checked_mul(SCALE_1E8).ok_or_else(|| {
+                PortError::Broker("available cash overflow".to_string())
+            })?;
+            if required_scaled > avail_scaled {
+                return Err(PortError::Broker(format!(
+                    "insufficient buying power: required={:.6} > cash_available={:.6}",
+                    qty * limit_px,
+                    (cash_available_1e8 as f64) / (SCALE_1E8 as f64)
+                )));
+            }
+        }
+
         let seq = g.next_order_seq;
         g.next_order_seq += 1;
         let order_id = format!("MOCK-ORD-{seq:06}");
@@ -293,6 +333,10 @@ impl BrokerPort for MockBroker {
             match req.side {
                 Side::Buy => {
                     g.account.cash_usd -= notional;
+                    g.account.non_marginable_buying_power_usd =
+                        (g.account.non_marginable_buying_power_usd - notional).max(0.0);
+                    g.account.buying_power_usd =
+                        (g.account.buying_power_usd - notional).max(0.0);
                     let pos = g.positions.entry(sym.clone()).or_insert(BrokerPosition {
                         symbol: sym.clone(),
                         qty: 0.0,
@@ -307,6 +351,8 @@ impl BrokerPort for MockBroker {
                 }
                 Side::Sell => {
                     g.account.cash_usd += notional;
+                    g.account.non_marginable_buying_power_usd += notional;
+                    g.account.buying_power_usd += notional;
                     if let Some(pos) = g.positions.get_mut(&sym) {
                         let frac = if pos.qty > 0.0 {
                             (qty / pos.qty).clamp(0.0, 1.0)
@@ -322,6 +368,11 @@ impl BrokerPort for MockBroker {
             }
             ("filled".to_string(), qty, Some(fill_px))
         } else {
+            if req.side == Side::Buy {
+                let limit_hold = qty * limit_px;
+                g.account.non_marginable_buying_power_usd =
+                    (g.account.non_marginable_buying_power_usd - limit_hold).max(0.0);
+            }
             ("new".to_string(), 0.0, None)
         };
 

@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::domain::date::IsoDate;
+
 /// Canonical Alpaca paper trading API base URL.
 pub const PAPER_ALPACA_BASE_URL: &str = "https://paper-api.alpaca.markets";
 
@@ -17,6 +19,9 @@ pub const DRAIN_MODE_FILENAME: &str = "DRAIN_MODE.lock";
 
 /// Operator live-arming lock file required as the 3rd live authorization factor.
 pub const LIVE_UNLOCK_FILENAME: &str = "LIVE_ARMED.lock";
+
+/// Minimum mandatory calendar days elapsed in `--paper` burn-in before `--live` is unlocked.
+pub const MIN_PAPER_BURN_IN_DAYS: i64 = 30;
 
 /// Execution mode selected by the CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -51,6 +56,8 @@ pub struct LiveLockContext {
     pub live_unlock_file_present: bool,
     pub drain_mode_active: bool,
     pub alpaca_base_url: String,
+    pub first_paper_run_date: Option<IsoDate>,
+    pub today_ny: IsoDate,
 }
 
 /// Safety lock failure reasons (every failure is hard-blocking).
@@ -74,6 +81,26 @@ pub enum SafetyLockError {
         mode: String,
         reason: String,
     },
+
+    #[error(
+        "live execution requires >= {required_days} days of --paper burn-in ({elapsed_days} days elapsed)"
+    )]
+    InsufficientPaperBurnIn {
+        elapsed_days: i64,
+        required_days: i64,
+    },
+}
+
+/// Computes elapsed calendar days in `--paper` burn-in up to `today_ny` (clamped at 0).
+#[must_use]
+pub fn days_elapsed_in_paper(first_paper_run_date: Option<IsoDate>, today_ny: IsoDate) -> i64 {
+    match first_paper_run_date {
+        Some(first) => today_ny
+            .days_since_unix_epoch()
+            .saturating_sub(first.days_since_unix_epoch())
+            .max(0),
+        None => 0,
+    }
 }
 
 /// Strictly validates that `base_url` uses HTTPS and matches the required Alpaca host for `mode`.
@@ -145,11 +172,13 @@ pub fn validate_alpaca_base_url(base_url: &str, mode: RunMode) -> Result<(), Saf
 ///
 /// - `DryRun` / `Health` / `VerifyGolden`: read-only modes; pass without live unlock.
 /// - `Paper`: blocks if `DRAIN_MODE.lock` is present; requires `paper-api.alpaca.markets`.
-/// - `Live`: requires ALL FOUR independent locks simultaneously:
+/// - `Live`: requires ALL SIX independent locks simultaneously:
 ///   1. No `DRAIN_MODE.lock` active
 ///   2. `--confirm-live-capital` CLI flag set
 ///   3. `VORTEX_ALLOW_LIVE_TRADING=YES_LIVE_CAPITAL`
-///   4. Operator unlock file present AND `https://api.alpaca.markets` endpoint.
+///   4. Operator unlock file present (`LIVE_ARMED.lock`)
+///   5. `https://api.alpaca.markets` endpoint strictly validated
+///   6. At least `MIN_PAPER_BURN_IN_DAYS` (`30`) elapsed calendar days since `first_paper_run_date`.
 pub fn verify_live_safety_lock(ctx: &LiveLockContext) -> Result<(), SafetyLockError> {
     match ctx.mode {
         RunMode::Health | RunMode::VerifyGolden | RunMode::DryRun => Ok(()),
@@ -174,6 +203,13 @@ pub fn verify_live_safety_lock(ctx: &LiveLockContext) -> Result<(), SafetyLockEr
                 return Err(SafetyLockError::MissingUnlockFile);
             }
             validate_alpaca_base_url(&ctx.alpaca_base_url, RunMode::Live)?;
+            let elapsed_days = days_elapsed_in_paper(ctx.first_paper_run_date, ctx.today_ny);
+            if elapsed_days < MIN_PAPER_BURN_IN_DAYS {
+                return Err(SafetyLockError::InsufficientPaperBurnIn {
+                    elapsed_days,
+                    required_days: MIN_PAPER_BURN_IN_DAYS,
+                });
+            }
             Ok(())
         }
     }

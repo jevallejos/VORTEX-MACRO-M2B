@@ -3,7 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::types::{DomainError, Price1e8, Qty1e8, Side, StrategyConfig};
+use crate::domain::types::{DomainError, Price1e8, Qty1e8, Side, StrategyConfig, SCALE_1E8};
+
+/// One US cent (`$0.01`) in `SCALE_1E8` units retained as strict rounding headroom on BUY Limit clamps.
+pub const BUYING_POWER_CLAMP_HEADROOM_1E8: i128 = 1_000_000;
 
 /// Live NBBO quote snapshot used for pre-trade execution hygiene and collar pricing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,9 +93,10 @@ pub fn evaluate_open_gap_and_collar(
             ),
         });
     }
-    if !(0..10_000).contains(&config.collar_bps) {
+    let collar_bps = config.collar_bps_for(&norm_symbol);
+    if !(0..10_000).contains(&collar_bps) {
         return Err(DomainError::InvalidInput {
-            detail: format!("collar_bps must be in [0, 9999], got {}", config.collar_bps),
+            detail: format!("collar_bps must be in [0, 9999], got {collar_bps}"),
         });
     }
 
@@ -144,7 +148,7 @@ pub fn evaluate_open_gap_and_collar(
     let limit_price = match side {
         Side::Buy => {
             let ask_1e8 = Price1e8::from_f64_round(quote.ask)?;
-            let factor = 10_000_i128 + config.collar_bps;
+            let factor = 10_000_i128 + collar_bps;
             let raw_limit = ask_1e8
                 .raw()
                 .checked_mul(factor)
@@ -157,7 +161,7 @@ pub fn evaluate_open_gap_and_collar(
         }
         Side::Sell => {
             let bid_1e8 = Price1e8::from_f64_round(quote.bid)?;
-            let factor = 10_000_i128 - config.collar_bps;
+            let factor = 10_000_i128 - collar_bps;
             let raw_limit = bid_1e8
                 .raw()
                 .checked_mul(factor)
@@ -174,6 +178,47 @@ pub fn evaluate_open_gap_and_collar(
         spread_bps,
         limit_price_1e8: limit_price.raw(),
     })
+}
+
+/// Hard Cash `0x` buying-power clamp applied before submitting any `BUY Limit` order.
+///
+/// Computes `max_qty_1e8 = floor((available_cash_1e8 - 1_000_000) * SCALE_1E8 / limit_price_1e8)`
+/// (retaining `$0.01` rounding headroom), clamps `planned_qty_1e8.min(max_qty_1e8)`, and
+/// truncates conservatively to 6 decimal places (multiples of `100` in `SCALE_1E8`) so that
+/// `qty_formatted * limit_price <= available_cash_1e8` holds mathematically on 100% of sends.
+///
+/// Returns `Ok(0)` when `available_cash_1e8 <= $0.01` or the clamped share count truncates to zero.
+pub fn clamp_buy_limit_qty_1e8(
+    planned_qty_1e8: i128,
+    limit_price_1e8: i128,
+    available_cash_1e8: i128,
+) -> Result<i128, DomainError> {
+    if planned_qty_1e8 <= 0 {
+        return Ok(0);
+    }
+    if limit_price_1e8 <= 0 {
+        return Err(DomainError::InvalidPrice {
+            symbol: "LIMIT".to_string(),
+            detail: format!("limit_price_1e8 must be > 0, got {limit_price_1e8}"),
+        });
+    }
+    if available_cash_1e8 <= BUYING_POWER_CLAMP_HEADROOM_1E8 {
+        return Ok(0);
+    }
+    let spendable_1e8 = available_cash_1e8
+        .checked_sub(BUYING_POWER_CLAMP_HEADROOM_1E8)
+        .ok_or_else(|| DomainError::ArithmeticOverflow {
+            context: "clamp_buy_limit_qty_1e8 spendable".to_string(),
+        })?;
+    let max_qty_1e8 = spendable_1e8
+        .checked_mul(SCALE_1E8)
+        .ok_or_else(|| DomainError::ArithmeticOverflow {
+            context: "clamp_buy_limit_qty_1e8 max_qty".to_string(),
+        })?
+        / limit_price_1e8;
+    let clamped_1e8 = planned_qty_1e8.min(max_qty_1e8).max(0);
+    let truncated_6dp_1e8 = (clamped_1e8 / 100) * 100;
+    Ok(truncated_6dp_1e8)
 }
 
 /// Formats a positive `SCALE_1E8` share quantity conservatively truncated to 6 decimal places.

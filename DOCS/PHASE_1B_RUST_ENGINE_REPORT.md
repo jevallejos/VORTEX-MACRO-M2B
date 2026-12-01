@@ -375,3 +375,180 @@ OK
 ```text
 SRC_FILES=24 FORBID_UNSAFE_LIB=True FORBID_UNSAFE_MAIN=True FORBIDDEN_HITS=0 SECRET_HITS=0
 ```
+
+---
+
+## 7. Adenda Pre-Paper Hardening (Fase 1B.1)
+
+Antes del encendido en `--paper` sobre Alpaca Markets, se aplicó una misión quirúrgica de endurecimiento (**Fase 1B.1**) manteniendo intactos bit a bit `lab/`, `tests/golden_vectors_v1.json`, `tests/test_lab_invariants.py`, `src/domain/total_return.rs`, `src/domain/yang_zhang.rs`, `src/domain/strategy.rs`, `src/domain/rebalancer.rs` y `src/domain/ledger.rs`.
+
+- **Nuevo binario release auditado**: `target\release\vortex-macro-m2b.exe` (`2,776,064` bytes / `2.65 MiB`)
+- **Nuevo `Binary SHA256`**: `2befc9eaa45c6605cea16fd18f01043a07dcd6de15ae4711060ac29f3875e11f`
+- **Veredicto Fase 1B.1**: **APROBADO (`0` advertencias Clippy, `18/18` pruebas Rust PASS, `18/18` pruebas Python PASS, `Drift = 0`)**.
+
+### 7.1 Correcciones Quirúrgicas Implementadas
+
+1. **Sello anti-HTTP 403 `insufficient buying power` en `BUY Limit`** (`src/domain/types.rs`, `src/domain/gap_guard.rs`, `src/application/cycle_runner.rs`, `src/adapters/mock_broker.rs`):
+   - Collar diferenciado por clase de activo mediante `StrategyConfig::collar_bps_for`: **`15 bps`** para ETFs de caja (`SGOV`/`BIL`, `cash_collar_bps = 15`) y **`60 bps`** para pilares de riesgo (`VOO`/`SPY`/`TLT`/`GLDM`/`GLD`/`IBIT`).
+   - Clamp duro de poder de compra Cash `0x` en `clamp_buy_limit_qty_1e8` antes de enviar cualquier `BUY Limit`:
+     `max_qty_1e8 = floor((available_cash_1e8 - 1_000_000) * SCALE_1E8 / limit_price_1e8)` (conservando `$0.01` de holgura por redondeo) con recorte `qty_1e8 = planned_qty_1e8.min(max_qty_1e8)` truncado a `6` decimales (`(clamped / 100) * 100`), garantizando matemáticamente `qty_formatted * limit_price <= available_cash_1e8` en el `100%` de los envíos.
+   - `MockBroker::submit_limit_order` hace cumplir estrictamente la validación Cash `0x` real de Alpaca (`qty * limit_price > cash_available` -> `Err(PortError::Broker("insufficient buying power ..."))`) y sincroniza `non_marginable_buying_power_usd` en fills y órdenes abiertas.
+
+2. **Guardia de sesión NYSE real vía `GET /v2/clock`** (`src/ports/mod.rs`, `src/adapters/alpaca_client.rs`, `src/adapters/mock_broker.rs`, `src/application/cycle_runner.rs`, `src/main.rs`):
+   - Añadido DTO `MarketClock { is_open, timestamp_utc, next_open_utc, next_close_utc }` y `BrokerPort::get_clock(&self)` implementado sobre `GET /v2/clock` en `AlpacaBrokerClient` y en `MockBroker`.
+   - En `run_cycle` (`--paper` y `--live`), se consulta `broker.get_clock()?` antes de evaluar *quotes* o enviar órdenes: si `!clock.is_open`, sale limpiamente con `executed = false`, estado `"MARKET_CLOSED_PRE_OR_POST_SESSION"`, `exit code 0`, **0 órdenes** y sin alerta `CRITICAL`, resolviendo limpiamente el disparo invernal `13:31 UTC = 08:31 EST` del `systemd.timer`.
+   - En `--health` con credenciales Alpaca configuradas, imprime además `NYSE_CLOCK: is_open=...`, `ACCOUNT_CASH`, `NON_MARGINABLE_BP` y la tabla `tradable`/`fractionable` de los 5 ETFs del universo activo.
+
+3. **Aislamiento estricto Cash `0x` y Bootstrap en frío fail-closed** (`src/ports/mod.rs`, `src/adapters/alpaca_client.rs`, `src/application/cycle_runner.rs`):
+   - `AlpacaBrokerClient::get_account()` lee exclusivamente `cash` y `non_marginable_buying_power` de `GET /v2/account` (nunca `buying_power` apalancado `2x`/`4x`). El techo efectivo de compra en cada orden `BUY` es `min(cash, non_marginable_buying_power)` acotado por el efectivo disponible en el ledger local `T+1` (`AccountInfo::cash_0x_buying_power_1e8`).
+   - En arranque en frío (sin `state.json` persistido), se inicializa `PortfolioLedger` con `account.cash_1e8()` únicamente tras comprobar `positions.is_empty()` en el bróker; si el bróker ya tiene posiciones previas no rastreadas, aborta fail-closed con `AppError::UntrackedBrokerPositions` (`UNTRACKED_BROKER_POSITIONS`), `0` órdenes y sin escribir `state.json`.
+
+4. **Candado programático de `>= 30` días `--paper` (6.ª llave `--live`)** (`src/ports/mod.rs`, `src/application/safety_lock.rs`, `src/application/cycle_runner.rs`, `src/main.rs`):
+   - Añadido `first_paper_run_date: Option<IsoDate>` (`#[serde(default)]`) en `PersistedState`, grabado exclusivamente en modo `--paper` cuando era `None`.
+   - Añadida la 6.ª verificación en `verify_live_safety_lock`: `days_elapsed_in_paper(first_paper_run_date, today_ny) >= 30`, devolviendo `SafetyLockError::InsufficientPaperBurnIn { elapsed_days, required_days: 30 }` si faltan días (validada tanto en fail-fast en `main.rs` como dentro de `run_cycle`).
+
+### 7.2 Evidencia Verbatim de Compuertas Fase 1B.1 (`exit code 0`)
+
+#### 1. `cargo clippy --all-targets -- -D warnings` (`exit code 0`)
+
+```text
+    Checking vortex-macro-m2b v0.1.0 (D:\Desarrollo\VORTEX-MACRO-M2B)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.71s
+```
+
+#### 2. `cargo test -- --test-threads=1` (`18/18` PASS, `exit code 0`)
+
+```text
+   Compiling vortex-macro-m2b v0.1.0 (D:\Desarrollo\VORTEX-MACRO-M2B)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.82s
+     Running unittests src\lib.rs (target\debug\deps\vortex_macro_m2b-5d7014e69d509eb7.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\debug\deps\vortex_macro_m2b-536de6d20fcdbab0.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\chaos_and_lifecycle.rs (target\debug\deps\chaos_and_lifecycle-38c1434efcf27f21.exe)
+
+running 12 tests
+test chaos_accounting_drift_1e8_aborts ... ok
+test chaos_buy_limit_collar_never_exceeds_cash_buying_power ... ok
+test chaos_cold_start_aborts_on_untracked_broker_positions ... ok
+test chaos_double_safety_lock_live_mode ... ok
+test chaos_good_faith_violation_t_plus_1_blocked ... ok
+test chaos_ibit_weekend_gap_minus_20_39_pct_halts_execution ... ok
+test chaos_live_safety_lock_enforces_30_day_paper_burn_in ... ok
+test chaos_market_closed_clock_skips_cleanly_in_winter_est ... ok
+test chaos_monthly_cycle_idempotency_limit_orders_never_notional_and_ibit_halt_e2e ... ok
+test chaos_ptp_guard_blocks_all_20_forbidden_tickers ... ok
+test chaos_secret_redaction ... ok
+test static_hygiene_src_zero_unwrap_panic_unsafe_and_repo_utf8_lf ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests\golden_parity.rs (target\debug\deps\golden_parity-ab25f978242ff46d.exe)
+
+running 6 tests
+test golden_suite_1_causal_total_return_exact_parity ... ok
+test golden_suite_2_yang_zhang_all_4_windows_exact_parity ... ok
+test golden_suite_3_rebalance_ledger_scale_1e8_bit_for_bit_parity ... ok
+test golden_verifier_entrypoint_passes ... ok
+test std_hash_vectors_nist_and_fnv1a64 ... ok
+test tsmom_rp_strategy_closed_form_parity ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests vortex_macro_m2b
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+#### 3. `cargo build --release` (`exit code 0`)
+
+```text
+   Compiling vortex-macro-m2b v0.1.0 (D:\Desarrollo\VORTEX-MACRO-M2B)
+    Finished `release` profile [optimized] target(s) in 36.03s
+```
+
+- Tamaño: `2,776,064` bytes (`2.65 MiB`)
+- `Binary SHA256`: `2befc9eaa45c6605cea16fd18f01043a07dcd6de15ae4711060ac29f3875e11f`
+
+#### 4. `.\target\release\vortex-macro-m2b.exe --verify-golden` (`exit code 0`)
+
+```text
+GOLDEN VECTORS V1 PARITY OK | Drift=0 | schema=1.0.0 | S1_steps=6 (max_diff=1.42e-14) | S2_windows=4 (max_diff=3.47e-16) | S3_events=7 | S3_orders=9
+```
+
+#### 5. `.\target\release\vortex-macro-m2b.exe --health` y `--dry-run` (`exit code 0`)
+
+```text
+Binary Version: 0.1.0
+Binary SHA256: 2befc9eaa45c6605cea16fd18f01043a07dcd6de15ae4711060ac29f3875e11f
+Strategy Params: A1_4P_TSMOM_RP | horizons=[21, 63, 252] | weights=[0.25, 0.35, 0.4] | yz=63d(floor=0.05) | sigma_tgt=0.14 | phi=1.00 | deadband=0.04 | reserve=30bps | w_max_core=0.35 | w_max_ibit=0.20 | collar=60bps(cash=15bps) | ibit_gap_halt=10.0%
+Universe: low-ter (VOO, TLT, GLDM, IBIT + SGOV)
+Drift=0
+ALPACA_CREDS=NOT_CONFIGURED
+```
+
+```text
+VORTEX-MACRO-M2B | mode=dry-run | universe=low-ter | exec_date=2026-12-01 | signal_date=2026-11-30 | executed=false | Drift=0
+Status: dry-run
+Target Weights:
+  GLDM  :   0.00%
+  IBIT  :   0.00%
+  TLT   :   0.00%
+  VOO   :   0.00%
+  SGOV  : 100.00% (cash sleeve)
+Planned Orders (1):
+  [CASH_SWEEP_BUY ] BUY  SGOV  qty=19.789529 @ ~$100.71 (~$1993.00)
+```
+
+#### 6. `python -m unittest discover -s tests -v` (`18/18` PASS, `exit code 0`)
+
+```text
+test_allowed_non_ptp_universe_passes (test_lab_invariants.TestAntiPTPBarrier.test_allowed_non_ptp_universe_passes) ... ok
+test_forbidden_ptp_tickers_raise (test_lab_invariants.TestAntiPTPBarrier.test_forbidden_ptp_tickers_raise) ... ok
+test_run_backtest_rejects_ptp_in_risky_or_cash (test_lab_invariants.TestAntiPTPBarrier.test_run_backtest_rejects_ptp_in_risky_or_cash) ... ok
+test_adversarial_zero_lookahead_series_and_full_backtests (test_lab_invariants.TestCausalTotalReturn.test_adversarial_zero_lookahead_series_and_full_backtests)
+Radically mutate ALL prices, dividends, and splits strictly AFTER T_cut. ... ok
+test_hand_derived_6day_split_and_dividends_wht15_and_wht30 (test_lab_invariants.TestCausalTotalReturn.test_hand_derived_6day_split_and_dividends_wht15_and_wht30)
+Verify 6-day raw series with 2:1 split and $2.00 dividend @ 15% and 30% WHT. ... ok
+test_reverse_split_1_for_2_bil_no_spurious_jump (test_lab_invariants.TestCausalTotalReturn.test_reverse_split_1_for_2_bil_no_spurious_jump)
+Verify 1:2 reverse split (1.0, 2.0) like BIL 2017-11-30 produces zero jump. ... ok
+test_golden_vectors_v1_exact_recomputation (test_lab_invariants.TestGoldenVectorsAndRepoHygiene.test_golden_vectors_v1_exact_recomputation)
+If tests/golden_vectors_v1.json exists, verify all 3 suites match recomputation. ... ok
+test_repo_hygiene_utf8_no_bom_pure_lf (test_lab_invariants.TestGoldenVectorsAndRepoHygiene.test_repo_hygiene_utf8_no_bom_pure_lf)
+Every .py, .json, .md, .toml, and .gitignore file must be UTF-8 (no BOM) + pure LF. ... ok
+test_multimonth_lifecycle_wht_splits_fees_cash_sweep_invariants (test_lab_invariants.TestScale1E8AccountingInvariants.test_multimonth_lifecycle_wht_splits_fees_cash_sweep_invariants)
+Full lifecycle test across Alpaca (15%/30% WHT) and IBKR (15% WHT & 0% QII). ... ok
+test_negative_accounting_drift_1e8_raises (test_lab_invariants.TestScale1E8AccountingInvariants.test_negative_accounting_drift_1e8_raises)
+Corrupting ledger.cash_settled_1e8 by +1 or -1 (1e-8 USD) must raise AccountingDriftError. ... ok
+test_compute_dsr_monotonicity_and_bounds (test_lab_invariants.TestStatisticalPrimitives.test_compute_dsr_monotonicity_and_bounds)
+Verify DSR in [0, 1], increases with Sharpe, decreases with M, and matches closed form. ... ok
+test_compute_ledoit_wolf_pvalue (test_lab_invariants.TestStatisticalPrimitives.test_compute_ledoit_wolf_pvalue)
+Verify identical series (delta==0, p>0.5), strong alpha (p<0.05), and seed determinism. ... ok
+test_jacobi_eigenvalues_closed_form (test_lab_invariants.TestStatisticalPrimitives.test_jacobi_eigenvalues_closed_form)
+Verify Jacobi eigensolver on tridiagonal 3x3 and equicorrelated 4x4 matrices. ... ok
+test_norm_cdf_and_norm_ppf_accuracy (test_lab_invariants.TestStatisticalPrimitives.test_norm_cdf_and_norm_ppf_accuracy)
+Verify norm_cdf(norm_ppf(p)) == p to < 1e-7 and exact math.erfc identity. ... ok
+test_participation_ratio_closed_form (test_lab_invariants.TestStatisticalPrimitives.test_participation_ratio_closed_form)
+Verify N_eff on Identity (4.0), Rank-1 (1.0), Block-Diagonal (2.0), and rho=0.5 (16/7). ... ok
+test_closed_form_symmetric_and_asymmetric_components (test_lab_invariants.TestYangZhangAnalytical.test_closed_form_symmetric_and_asymmetric_components)
+Compare compute_yang_zhang_components against independent closed-form math. ... ok
+test_ex_date_dividend_and_split_no_spurious_vol_spike (test_lab_invariants.TestYangZhangAnalytical.test_ex_date_dividend_and_split_no_spurious_vol_spike)
+Inject 5% dividend drop AND 2:1 split (same-day and separate-day): YZ vol must not spike. ... ok
+test_volatility_floor_clamping_and_series_warmup (test_lab_invariants.TestYangZhangAnalytical.test_volatility_floor_clamping_and_series_warmup)
+Verify vol_floor=0.05 clamping on near-flat & flat series plus series warmup. ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 1.092s
+
+OK
+```

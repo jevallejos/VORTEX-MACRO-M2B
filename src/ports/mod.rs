@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::domain::date::IsoDate;
 use crate::domain::gap_guard::QuoteSnapshot;
-use crate::domain::ledger::PortfolioLedger;
+use crate::domain::ledger::{to_1e8_round_half_even, PortfolioLedger};
 use crate::domain::types::{DomainError, OrderType, RawBar, Side, UniverseProfile};
 
 /// Typed boundary error returned by external adapters implementing port traits.
@@ -24,6 +25,9 @@ pub enum PortError {
 
     #[error("I/O error in {context}: {message}")]
     Io { context: String, message: String },
+
+    #[error("broker error: {0}")]
+    Broker(String),
 
     #[error("broker rejected request (code={code:?}): {message}")]
     BrokerRejected {
@@ -54,6 +58,36 @@ pub struct AccountInfo {
     pub trading_blocked: bool,
     pub account_blocked: bool,
     pub non_marginable_buying_power_usd: f64,
+}
+
+impl AccountInfo {
+    /// Exact cash balance in `SCALE_1E8` units.
+    pub fn cash_1e8(&self) -> Result<i128, DomainError> {
+        to_1e8_round_half_even(self.cash_usd)
+    }
+
+    /// Exact `non_marginable_buying_power` in `SCALE_1E8` units.
+    pub fn non_marginable_buying_power_1e8(&self) -> Result<i128, DomainError> {
+        to_1e8_round_half_even(self.non_marginable_buying_power_usd)
+    }
+
+    /// Strict Cash `0x` buying power ceiling: `min(cash, non_marginable_buying_power).max(0)`.
+    ///
+    /// Never uses leveraged `buying_power` (`2x`/`4x` margin).
+    pub fn cash_0x_buying_power_1e8(&self) -> Result<i128, DomainError> {
+        let cash = self.cash_1e8()?;
+        let nmbp = self.non_marginable_buying_power_1e8()?;
+        Ok(cash.min(nmbp).max(0))
+    }
+}
+
+/// Real-time NYSE session clock reported by the brokerage (`GET /v2/clock`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketClock {
+    pub is_open: bool,
+    pub timestamp_utc: String,
+    pub next_open_utc: String,
+    pub next_close_utc: String,
 }
 
 /// Live position reported by the brokerage account.
@@ -215,6 +249,8 @@ pub struct PersistedState {
     pub last_rebalance_month: Option<String>,
     pub last_signal_date: Option<String>,
     pub last_exec_date: Option<String>,
+    #[serde(default)]
+    pub first_paper_run_date: Option<IsoDate>,
     pub ledger: PortfolioLedger,
     pub submitted_client_order_ids: Vec<String>,
     pub last_target_weights: BTreeMap<String, f64>,
@@ -258,6 +294,7 @@ impl AuditLedgerEntry {
 
 /// Outbound brokerage execution and account-state port.
 pub trait BrokerPort {
+    fn get_clock(&self) -> Result<MarketClock, PortError>;
     fn get_account(&self) -> Result<AccountInfo, PortError>;
     fn list_positions(&self) -> Result<Vec<BrokerPosition>, PortError>;
     fn get_asset(&self, symbol: &str) -> Result<AssetInfo, PortError>;
