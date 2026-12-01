@@ -1,0 +1,31 @@
+[Unit]
+Description=VORTEX-MACRO-M2B Monthly Macro Rebalance Execution Cycle
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=vortex
+Group=vortex
+WorkingDirectory=/opt/vortex-macro-m2b
+EnvironmentFile=/etc/vortex-macro-m2b/vortex.env
+# Default runs in PAPER mode. Live promotion requires explicit operator change:
+# ExecStart=/opt/vortex-macro-m2b/bin/vortex-macro-m2b --live --confirm-live-capital --universe low-ter
+ExecStart=/opt/vortex-macro-m2b/bin/vortex-macro-m2b --paper --universe low-ter
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=vortex-macro-m2b
+
+# Systemd sandboxing & privilege hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/opt/vortex-macro-m2b/state /opt/vortex-macro-m2b/data_cache /opt/vortex-macro-m2b/logs
+TimeoutStartSec=120

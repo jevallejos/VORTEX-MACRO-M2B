@@ -1,0 +1,14 @@
+[Unit]
+Description=VORTEX-MACRO-M2B Weekday NYSE Open Trigger (Covers EDT & EST 09:31 NY)
+
+[Timer]
+# 13:31 UTC = 09:31 EDT (Mar-Nov); 14:31 UTC = 09:31 EST (Nov-Mar).
+# Calendar + monthly idempotency guard guarantees at most 1 execution per month.
+OnCalendar=Mon..Fri *-*-* 13:31:00 UTC
+OnCalendar=Mon..Fri *-*-* 14:31:00 UTC
+AccuracySec=5s
+Persistent=false
+Unit=vortex-macro-m2b.service
+
+[Install]
+WantedBy=timers.target
