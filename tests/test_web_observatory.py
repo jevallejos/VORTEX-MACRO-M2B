@@ -30,9 +30,9 @@ using strictly Python 3.12 standard library modules:
   4. TestLinuxTokioInstallerAndRepoHygiene:
      - UTF-8 (no BOM) + pure LF (`\n`, zero `\r`) across all Phase 2 deliverables.
      - `bash -n` syntax validation of `deploy/install_tokio_macro.sh` when available.
-     - Required systemd hardening, directory layout, port 8790, and `vmacro` CLI.
+     - Required systemd hardening, directory layout, port 8791, and `vmacro` CLI.
      - Strict ZERO-TOUCH isolation from existing Tokio services (`vortex-m2b-spot`,
-       `vortex-m2b-web`, `/home/ubuntu/vortex-rs`, ports `8787`/`8788`/`8789`).
+       `vortex-m2b-web`, `/home/ubuntu/vortex-rs`, ports `8787`/`8788`/`8789`/`8790`).
 """
 
 from __future__ import annotations
@@ -890,6 +890,102 @@ class TestWebObservatoryLiveEndpointsAndSecretCanaries(unittest.TestCase):
                 server.server_close()
                 thread.join(timeout=5)
 
+    def test_default_port_8791_and_next_first_nyse_advances_after_close(self) -> None:
+        """Default observatory port must be 8791 and Next 1st NYSE must advance after market close."""
+        web = _import_web()
+        self.assertEqual(
+            inspect.signature(web.ObservatoryService.__init__).parameters["port"].default,
+            8791,
+        )
+        self.assertEqual(
+            inspect.signature(web.create_server).parameters["port"].default,
+            8791,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="vortex_clk_qa_") as tmpdir:
+            svc = web.ObservatoryService(run_dir=tmpdir, no_network=True)
+            cal_dec_jan = [
+                {"date": "2026-12-01", "open": "09:30", "close": "16:00"},
+                {"date": "2026-12-02", "open": "09:30", "close": "16:00"},
+                {"date": "2027-01-04", "open": "09:30", "close": "16:00"},
+            ]
+            d_dec1 = dt.date(2026, 12, 1)
+
+            # 1. Pre-open on 2026-12-01 (08:31 EST) -> same day 2026-12-01
+            clk_pre = svc._build_clock_block(
+                {
+                    "clock": {
+                        "is_open": False,
+                        "timestamp": "2026-12-01T13:31:00Z",
+                        "next_open": "2026-12-01T14:30:00Z",
+                        "next_close": "2026-12-01T21:00:00Z",
+                    },
+                    "calendar": cal_dec_jan,
+                },
+                d_dec1,
+            )
+            self.assertEqual(clk_pre["next_first_trading_day"], "2026-12-01")
+
+            # 2. Intraday open on 2026-12-01 (11:00 EST) -> same day 2026-12-01
+            clk_open = svc._build_clock_block(
+                {
+                    "clock": {
+                        "is_open": True,
+                        "timestamp": "2026-12-01T16:00:00Z",
+                        "next_open": "2026-12-02T14:30:00Z",
+                        "next_close": "2026-12-01T21:00:00Z",
+                    },
+                    "calendar": cal_dec_jan,
+                },
+                d_dec1,
+            )
+            self.assertEqual(clk_open["next_first_trading_day"], "2026-12-01")
+
+            # 3. Post-close on 2026-12-01 (16:05 EST) -> advances to 2027-01-04
+            clk_post = svc._build_clock_block(
+                {
+                    "clock": {
+                        "is_open": False,
+                        "timestamp": "2026-12-01T21:05:00Z",
+                        "next_open": "2026-12-02T14:30:00Z",
+                        "next_close": "2026-12-02T21:00:00Z",
+                    },
+                    "calendar": cal_dec_jan,
+                },
+                d_dec1,
+            )
+            self.assertEqual(clk_post["next_first_trading_day"], "2027-01-04")
+
+            # 4. Early close on 1st trading day (13:30 EST, next_open on next day) -> advances to 2027-01-04
+            clk_early = svc._build_clock_block(
+                {
+                    "clock": {
+                        "is_open": False,
+                        "timestamp": "2026-12-01T18:30:00Z",
+                        "next_open": "2026-12-02T14:30:00Z",
+                        "next_close": "2026-12-02T21:00:00Z",
+                    },
+                    "calendar": cal_dec_jan,
+                },
+                d_dec1,
+            )
+            self.assertEqual(clk_early["next_first_trading_day"], "2027-01-04")
+
+            # 5. LOCAL_FALLBACK before vs after 16:00 ET
+            fb_pre = svc._build_clock_block(
+                {"clock": None, "calendar": []},
+                d_dec1,
+                now_utc=dt.datetime(2026, 12, 1, 14, 0, tzinfo=dt.timezone.utc),
+            )
+            self.assertEqual(fb_pre["next_first_trading_day"], "2026-12-01")
+
+            fb_post = svc._build_clock_block(
+                {"clock": None, "calendar": []},
+                d_dec1,
+                now_utc=dt.datetime(2026, 12, 1, 21, 5, tzinfo=dt.timezone.utc),
+            )
+            self.assertEqual(fb_post["next_first_trading_day"], "2027-01-04")
+
     def test_drain_mode_lock_detected_in_meta(self) -> None:
         """Presence of DRAIN_MODE.lock must surface immediately as meta.drain_mode == True."""
         web = _import_web()
@@ -915,6 +1011,102 @@ class TestWebObservatoryLiveEndpointsAndSecretCanaries(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+    def test_default_port_8791_and_next_first_nyse_advances_after_close(self) -> None:
+        """Default observatory port must be 8791 and Next 1st NYSE must advance after market close."""
+        web = _import_web()
+        self.assertEqual(
+            inspect.signature(web.ObservatoryService.__init__).parameters["port"].default,
+            8791,
+        )
+        self.assertEqual(
+            inspect.signature(web.create_server).parameters["port"].default,
+            8791,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="vortex_clk_qa_") as tmpdir:
+            svc = web.ObservatoryService(run_dir=tmpdir, no_network=True)
+            cal_dec_jan = [
+                {"date": "2026-12-01", "open": "09:30", "close": "16:00"},
+                {"date": "2026-12-02", "open": "09:30", "close": "16:00"},
+                {"date": "2027-01-04", "open": "09:30", "close": "16:00"},
+            ]
+            d_dec1 = dt.date(2026, 12, 1)
+
+            # 1. Pre-open on 2026-12-01 (08:31 EST) -> same day 2026-12-01
+            clk_pre = svc._build_clock_block(
+                {
+                    "clock": {
+                        "is_open": False,
+                        "timestamp": "2026-12-01T13:31:00Z",
+                        "next_open": "2026-12-01T14:30:00Z",
+                        "next_close": "2026-12-01T21:00:00Z",
+                    },
+                    "calendar": cal_dec_jan,
+                },
+                d_dec1,
+            )
+            self.assertEqual(clk_pre["next_first_trading_day"], "2026-12-01")
+
+            # 2. Intraday open on 2026-12-01 (11:00 EST) -> same day 2026-12-01
+            clk_open = svc._build_clock_block(
+                {
+                    "clock": {
+                        "is_open": True,
+                        "timestamp": "2026-12-01T16:00:00Z",
+                        "next_open": "2026-12-02T14:30:00Z",
+                        "next_close": "2026-12-01T21:00:00Z",
+                    },
+                    "calendar": cal_dec_jan,
+                },
+                d_dec1,
+            )
+            self.assertEqual(clk_open["next_first_trading_day"], "2026-12-01")
+
+            # 3. Post-close on 2026-12-01 (16:05 EST) -> advances to 2027-01-04
+            clk_post = svc._build_clock_block(
+                {
+                    "clock": {
+                        "is_open": False,
+                        "timestamp": "2026-12-01T21:05:00Z",
+                        "next_open": "2026-12-02T14:30:00Z",
+                        "next_close": "2026-12-02T21:00:00Z",
+                    },
+                    "calendar": cal_dec_jan,
+                },
+                d_dec1,
+            )
+            self.assertEqual(clk_post["next_first_trading_day"], "2027-01-04")
+
+            # 4. Early close on 1st trading day (13:30 EST, next_open on next day) -> advances to 2027-01-04
+            clk_early = svc._build_clock_block(
+                {
+                    "clock": {
+                        "is_open": False,
+                        "timestamp": "2026-12-01T18:30:00Z",
+                        "next_open": "2026-12-02T14:30:00Z",
+                        "next_close": "2026-12-02T21:00:00Z",
+                    },
+                    "calendar": cal_dec_jan,
+                },
+                d_dec1,
+            )
+            self.assertEqual(clk_early["next_first_trading_day"], "2027-01-04")
+
+            # 5. LOCAL_FALLBACK before vs after 16:00 ET
+            fb_pre = svc._build_clock_block(
+                {"clock": None, "calendar": []},
+                d_dec1,
+                now_utc=dt.datetime(2026, 12, 1, 14, 0, tzinfo=dt.timezone.utc),
+            )
+            self.assertEqual(fb_pre["next_first_trading_day"], "2026-12-01")
+
+            fb_post = svc._build_clock_block(
+                {"clock": None, "calendar": []},
+                d_dec1,
+                now_utc=dt.datetime(2026, 12, 1, 21, 5, tzinfo=dt.timezone.utc),
+            )
+            self.assertEqual(fb_post["next_first_trading_day"], "2027-01-04")
 
 
 # ---------------------------------------------------------------------------
@@ -1249,7 +1441,7 @@ class TestLinuxTokioInstallerAndRepoHygiene(unittest.TestCase):
         )
 
     def test_installer_required_structure_hardening_and_vmacro_cli(self) -> None:
-        """Installer must include strict bash flags, systemd hardening, port 8790, and vmacro CLI."""
+        """Installer must include strict bash flags, systemd hardening, port 8791, and vmacro CLI."""
         self.assertTrue(INSTALLER_PATH.is_file(), f"Missing installer: {INSTALLER_PATH}")
         text = INSTALLER_PATH.read_text(encoding="utf-8")
         lines = text.splitlines()
@@ -1263,7 +1455,9 @@ class TestLinuxTokioInstallerAndRepoHygiene(unittest.TestCase):
             "vortex-macro-m2b.timer",
             "vortex-macro-web.service",
             "/usr/local/bin/vmacro",
-            "--port 8790",
+            'DEFAULT_WEB_PORT="8791"',
+            "--port 8791",
+            "--reconcile-pending",
             "User=ubuntu",
             "MemoryMax=128M",
             "Nice=19",
@@ -1274,6 +1468,7 @@ class TestLinuxTokioInstallerAndRepoHygiene(unittest.TestCase):
             "--verify-golden",
             "health",
             "dry-run",
+            "reconcile",
             "verify-golden",
             "timer",
             "logs",
@@ -1290,7 +1485,7 @@ class TestLinuxTokioInstallerAndRepoHygiene(unittest.TestCase):
         )
 
     def test_installer_zero_touch_isolation_from_existing_tokio_services(self) -> None:
-        """Installer must NEVER touch existing Tokio directories, ports 8787-8789, or spot/web services."""
+        """Installer must NEVER touch existing Tokio directories, ports 8787-8790, or spot/web services."""
         self.assertTrue(INSTALLER_PATH.is_file(), f"Missing installer: {INSTALLER_PATH}")
         text = INSTALLER_PATH.read_text(encoding="utf-8")
 
@@ -1302,8 +1497,8 @@ class TestLinuxTokioInstallerAndRepoHygiene(unittest.TestCase):
                 msg=f"ZERO-TOUCH violation: installer references forbidden path {forbidden_dir!r}",
             )
 
-        # 2. Zero references to reserved sibling ports 8787, 8788, 8789
-        port_hits = re.findall(r"(?<!\d)(8787|8788|8789)(?!\d)", text)
+        # 2. Zero references to reserved sibling ports 8787, 8788, 8789, 8790
+        port_hits = re.findall(r"(?<!\d)(8787|8788|8789|8790)(?!\d)", text)
         self.assertEqual(
             port_hits,
             [],

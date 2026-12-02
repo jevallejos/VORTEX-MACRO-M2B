@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """VORTEX-MACRO-M2B Read-Only Institutional Web Observatory (100% Python stdlib).
 
-Standalone read-only monitoring server bound strictly to 127.0.0.1 (default port 8790).
+Standalone read-only monitoring server bound strictly to 127.0.0.1 (default port 8791).
 Implements exact causal market math parity with the Rust execution engine and Phase 1A
 research lab without importing `lab.*` so it runs standalone on Tokio Linux.
 """
@@ -983,10 +983,31 @@ def compute_first_nyse_trading_day(year: int, month: int) -> date:
     return cur
 
 
-def compute_next_first_trading_day_fallback(today_ny: date) -> str:
-    """Next upcoming (or current-day) 1st NYSE trading session of a month."""
+def _utc_to_ny_et(dt_utc: datetime) -> datetime:
+    """Convert a UTC datetime to US/Eastern wall clock (EST -05:00 / EDT -04:00) using stdlib."""
+    if dt_utc.tzinfo is None:
+        utc_dt = dt_utc.replace(tzinfo=timezone.utc)
+    else:
+        utc_dt = dt_utc.astimezone(timezone.utc)
+    year = utc_dt.year
+    mar1_wd = date(year, 3, 1).weekday()
+    dst_start_day = 1 + ((6 - mar1_wd) % 7) + 7
+    dst_start_utc = datetime(year, 3, dst_start_day, 7, 0, 0, tzinfo=timezone.utc)
+    nov1_wd = date(year, 11, 1).weekday()
+    dst_end_day = 1 + ((6 - nov1_wd) % 7)
+    dst_end_utc = datetime(year, 11, dst_end_day, 6, 0, 0, tzinfo=timezone.utc)
+    offset_hours = -4 if dst_start_utc <= utc_dt < dst_end_utc else -5
+    return utc_dt.astimezone(timezone(timedelta(hours=offset_hours)))
+
+
+def compute_next_first_trading_day_fallback(
+    today_ny: date,
+    *,
+    market_closed_for_day: bool = False,
+) -> str:
+    """Next upcoming (or active-day) 1st NYSE trading session of a month."""
     cand = compute_first_nyse_trading_day(today_ny.year, today_ny.month)
-    if today_ny <= cand:
+    if today_ny < cand or (today_ny == cand and not market_closed_for_day):
         return cand.isoformat()
     next_year = today_ny.year + (1 if today_ny.month == 12 else 0)
     next_month = 1 if today_ny.month == 12 else today_ny.month + 1
@@ -1055,7 +1076,7 @@ class ObservatoryService:
         *,
         universe_override: str | None = None,
         no_network: bool = False,
-        port: int = 8790,
+        port: int = 8791,
     ) -> None:
         self.run_dir: Path = Path(run_dir).resolve()
         self.universe_override: str | None = (
@@ -1469,12 +1490,41 @@ class ObservatoryService:
         self,
         alpaca_snap: dict[str, Any],
         today_ny: date,
+        *,
+        now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        now_utc = datetime.now(tz=timezone.utc)
+        now_utc_dt = now_utc or datetime.now(tz=timezone.utc)
+        if now_utc_dt.tzinfo is None:
+            now_utc_dt = now_utc_dt.replace(tzinfo=timezone.utc)
+        else:
+            now_utc_dt = now_utc_dt.astimezone(timezone.utc)
+
         clk = alpaca_snap.get("clock")
         cal = alpaca_snap.get("calendar") or []
 
-        next_first_td = compute_next_first_trading_day_fallback(today_ny)
+        is_open_opt: bool | None = bool(clk.get("is_open")) if isinstance(clk, dict) else None
+        ts_dt = (
+            _parse_iso_timestamp_utc(str(clk.get("timestamp") or ""))
+            if isinstance(clk, dict)
+            else None
+        )
+        ref_dt = ts_dt or now_utc_dt
+        ref_et = _utc_to_ny_et(ref_dt)
+        open_dt = _parse_iso_timestamp_utc(clk.get("next_open")) if isinstance(clk, dict) else None
+        next_open_later_day = (
+            _utc_to_ny_et(open_dt).date() > today_ny if open_dt is not None else False
+        )
+        past_regular_close_et = (
+            ref_et.date() > today_ny
+            or (ref_et.date() == today_ny and (ref_et.hour, ref_et.minute) >= (16, 0))
+        )
+        market_closed_for_day = (is_open_opt is not True) and (
+            next_open_later_day or past_regular_close_et
+        )
+
+        next_first_td = compute_next_first_trading_day_fallback(
+            today_ny, market_closed_for_day=market_closed_for_day
+        )
         if isinstance(cal, list) and cal:
             today_iso = today_ny.isoformat()
             ym_cur = today_ny.strftime("%Y-%m")
@@ -1495,18 +1545,19 @@ class ObservatoryService:
                 and isinstance(d.get("date"), str)
                 and d["date"].startswith(ym_next)
             )
-            if cur_month_dates and today_iso <= cur_month_dates[0]:
+            if cur_month_dates and (
+                today_iso < cur_month_dates[0]
+                or (today_iso == cur_month_dates[0] and not market_closed_for_day)
+            ):
                 next_first_td = cur_month_dates[0]
             elif next_month_dates:
                 next_first_td = next_month_dates[0]
 
         if isinstance(clk, dict):
             is_open = bool(clk.get("is_open"))
-            ts_utc = str(clk.get("timestamp") or now_utc.isoformat())
+            ts_utc = str(clk.get("timestamp") or now_utc_dt.isoformat())
             next_open = clk.get("next_open")
             next_close = clk.get("next_close")
-            open_dt = _parse_iso_timestamp_utc(next_open)
-            ref_dt = _parse_iso_timestamp_utc(ts_utc) or now_utc
             countdown_secs: int | None = None
             if open_dt is not None:
                 countdown_secs = max(0, int((open_dt - ref_dt).total_seconds()))
@@ -1523,7 +1574,7 @@ class ObservatoryService:
 
         return {
             "is_open": None,
-            "timestamp_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "timestamp_utc": now_utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "next_open_utc": None,
             "next_close_utc": None,
             "countdown_to_next_open_secs": None,
@@ -1660,9 +1711,10 @@ class ObservatoryService:
             env_cfg, "VORTEX_LIVE_UNLOCK_FILE", "LIVE_ARMED.lock"
         )
 
-        today_ny = datetime.now(tz=_NY_FIXED_TZ).date()
+        now_utc_dt = datetime.now(tz=timezone.utc)
+        today_ny = _utc_to_ny_et(now_utc_dt).date()
         today_ny_iso = today_ny.isoformat()
-        now_utc_iso = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_utc_iso = now_utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
         persisted = self._load_persisted_state(state_dir)
         journal_info = verify_audit_journal(state_dir / "audit_ledger.jsonl")
@@ -1934,7 +1986,7 @@ class ObservatoryService:
             elapsed_days = 0
 
         binary_sha, binary_path = self._find_binary_info()
-        clock_block = self._build_clock_block(alpaca_snap, today_ny)
+        clock_block = self._build_clock_block(alpaca_snap, today_ny, now_utc=now_utc_dt)
         equity_curve = self._build_equity_curve(
             persisted, ledger_summary, account_block, series_map, today_ny_iso
         )
@@ -3525,7 +3577,7 @@ class ReadOnlyObservatoryHandler(BaseHTTPRequestHandler):
 
 def create_server(
     run_dir: Path | str = ".",
-    port: int = 8790,
+    port: int = 8791,
     universe: str | None = None,
     no_network: bool = False,
 ) -> ThreadingObservatoryServer:
@@ -3637,7 +3689,7 @@ def run_self_test(
 
 
 def main(argv: list[str] | None = None) -> int:
-    default_port = int(os.environ.get("VORTEX_WEB_PORT", "8790"))
+    default_port = int(os.environ.get("VORTEX_WEB_PORT", "8791"))
     default_run_dir = os.environ.get("VORTEX_RUN_DIR", ".")
 
     parser = argparse.ArgumentParser(

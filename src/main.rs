@@ -12,11 +12,13 @@ use vortex_macro_m2b::adapters::file_store::FileStateStore;
 use vortex_macro_m2b::adapters::hash_std::sha256_file;
 use vortex_macro_m2b::adapters::telegram::TelegramNotifier;
 use vortex_macro_m2b::adapters::yahoo_history::YahooMarketDataAdapter;
-use vortex_macro_m2b::application::cycle_runner::{run_cycle, AppError, CycleOptions};
+use vortex_macro_m2b::application::cycle_runner::{
+    reconcile_pending_orders, run_cycle, AppError, CycleOptions,
+};
 use vortex_macro_m2b::application::golden_verifier::verify_golden_vectors_file;
 use vortex_macro_m2b::application::safety_lock::{
-    verify_live_safety_lock, LiveLockContext, RunMode, DRAIN_MODE_FILENAME, LIVE_ALPACA_BASE_URL,
-    LIVE_UNLOCK_FILENAME, PAPER_ALPACA_BASE_URL,
+    validate_alpaca_base_url, verify_live_safety_lock, LiveLockContext, RunMode,
+    DRAIN_MODE_FILENAME, LIVE_ALPACA_BASE_URL, LIVE_UNLOCK_FILENAME, PAPER_ALPACA_BASE_URL,
 };
 use vortex_macro_m2b::domain::date::IsoDate;
 use vortex_macro_m2b::domain::gap_guard::{format_fractional_qty_6dp, format_limit_price_2dp};
@@ -32,6 +34,7 @@ struct CliArgs {
     golden_path: PathBuf,
     force_cycle_for_paper_test: bool,
     confirm_live_capital: bool,
+    reconcile_pending: bool,
     show_help: bool,
 }
 
@@ -43,6 +46,7 @@ fn print_usage() {
          vortex-macro-m2b --verify-golden [--path tests/golden_vectors_v1.json]\n  \
          vortex-macro-m2b --dry-run [--universe low-ter|classic]\n  \
          vortex-macro-m2b --paper [--universe low-ter|classic] [--force-cycle-for-paper-test]\n  \
+         vortex-macro-m2b --reconcile-pending [--paper|--live] [--universe low-ter|classic]\n  \
          vortex-macro-m2b --live --confirm-live-capital [--universe low-ter|classic]"
     );
 }
@@ -56,6 +60,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             golden_path: PathBuf::from("tests/golden_vectors_v1.json"),
             force_cycle_for_paper_test: false,
             confirm_live_capital: false,
+            reconcile_pending: false,
             show_help: true,
         });
     }
@@ -69,6 +74,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
     let mut golden_path = PathBuf::from("tests/golden_vectors_v1.json");
     let mut force_cycle_for_paper_test = false;
     let mut confirm_live_capital = false;
+    let mut reconcile_pending = false;
     let mut show_help = false;
 
     let mut i = 0usize;
@@ -92,6 +98,9 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             }
             "--live" => {
                 set_unique_mode(&mut mode, RunMode::Live)?;
+            }
+            "--reconcile-pending" => {
+                reconcile_pending = true;
             }
             "--force-cycle-for-paper-test" => {
                 force_cycle_for_paper_test = true;
@@ -127,13 +136,26 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             golden_path,
             force_cycle_for_paper_test,
             confirm_live_capital,
+            reconcile_pending: false,
             show_help: true,
         });
     }
 
-    let selected_mode = mode.ok_or_else(|| {
-        "missing mode flag (--health, --verify-golden, --dry-run, --paper, or --live)".to_string()
-    })?;
+    let selected_mode = if reconcile_pending {
+        let m = mode.unwrap_or(RunMode::Paper);
+        if !matches!(m, RunMode::Paper | RunMode::Live) {
+            return Err(format!(
+                "--reconcile-pending only supports --paper (default) or --live, got --{}",
+                m.as_str()
+            ));
+        }
+        m
+    } else {
+        mode.ok_or_else(|| {
+            "missing mode flag (--health, --verify-golden, --dry-run, --paper, --reconcile-pending, or --live)"
+                .to_string()
+        })?
+    };
 
     Ok(CliArgs {
         mode: selected_mode,
@@ -141,6 +163,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         golden_path,
         force_cycle_for_paper_test,
         confirm_live_capital,
+        reconcile_pending,
         show_help: false,
     })
 }
@@ -371,8 +394,8 @@ fn run_engine_cycle(args: &CliArgs) -> Result<(), AppError> {
         live_unlock_file_present: live_unlock_present,
         alpaca_base_url,
         initial_capital_usd: 2_000.0,
-        poll_max_attempts: 10,
-        poll_interval_ms: 1_000,
+        fill_poll_attempts: 30,
+        fill_poll_interval_ms: 500,
     };
 
     let broker_ref: Option<&dyn BrokerPort> = broker_client
@@ -439,6 +462,58 @@ fn run_engine_cycle(args: &CliArgs) -> Result<(), AppError> {
     Ok(())
 }
 
+fn run_reconcile_pending(args: &CliArgs) -> Result<(), AppError> {
+    let state_dir = env_non_empty("VORTEX_STATE_DIR")
+        .map_or_else(|| PathBuf::from("state"), PathBuf::from);
+    let drain_lock = env_non_empty("VORTEX_DRAIN_LOCK")
+        .map_or_else(|| PathBuf::from(DRAIN_MODE_FILENAME), PathBuf::from);
+    let default_base = match args.mode {
+        RunMode::Live => LIVE_ALPACA_BASE_URL.to_string(),
+        _ => PAPER_ALPACA_BASE_URL.to_string(),
+    };
+    let alpaca_base_url = env_non_empty("APCA_API_BASE_URL").unwrap_or(default_base);
+    let alpaca_data_url = env_non_empty("APCA_DATA_BASE_URL")
+        .unwrap_or_else(|| DEFAULT_ALPACA_DATA_BASE_URL.to_string());
+
+    validate_alpaca_base_url(&alpaca_base_url, args.mode)?;
+
+    let key_id = env_non_empty("APCA_API_KEY_ID").ok_or_else(|| AppError::BrokerPrecondition {
+        detail: "APCA_API_KEY_ID environment variable is required".to_string(),
+    })?;
+    let secret = env_non_empty("APCA_API_SECRET_KEY").ok_or_else(|| AppError::BrokerPrecondition {
+        detail: "APCA_API_SECRET_KEY environment variable is required".to_string(),
+    })?;
+
+    let broker = AlpacaBrokerClient::new(
+        args.mode,
+        alpaca_base_url,
+        alpaca_data_url,
+        key_id,
+        secret,
+    )?;
+    let state_store = FileStateStore::new(state_dir, drain_lock);
+    let today_ny = today_ny_iso()?;
+
+    let report = reconcile_pending_orders(args.mode, today_ny, &broker, &state_store)?;
+    println!(
+        "VORTEX-MACRO-M2B RECONCILE | mode={} | universe={} | state_present={} | state_modified={} | reconciled_fills={} | terminal_no_fill={} | still_pending={} | ledger_cash_usd={:.2} | alpaca_cash_usd={:.2} | cash_diff_usd={:.4} (ok={}) | max_qty_diff={:.6} | Drift={}",
+        args.mode.as_str(),
+        args.universe.as_str(),
+        report.state_present,
+        report.state_modified,
+        report.reconciled_fills,
+        report.terminal_no_fill,
+        report.still_pending,
+        report.ledger_cash_usd,
+        report.alpaca_cash_usd,
+        report.cash_diff_usd,
+        report.cash_within_tolerance,
+        report.max_qty_diff,
+        report.drift_1e8
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args = match parse_cli_args() {
         Ok(a) => a,
@@ -454,10 +529,14 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let res = match args.mode {
-        RunMode::Health => run_health(args.universe),
-        RunMode::VerifyGolden => run_verify_golden(&args.golden_path),
-        RunMode::DryRun | RunMode::Paper | RunMode::Live => run_engine_cycle(&args),
+    let res = if args.reconcile_pending {
+        run_reconcile_pending(&args)
+    } else {
+        match args.mode {
+            RunMode::Health => run_health(args.universe),
+            RunMode::VerifyGolden => run_verify_golden(&args.golden_path),
+            RunMode::DryRun | RunMode::Paper | RunMode::Live => run_engine_cycle(&args),
+        }
     };
 
     match res {

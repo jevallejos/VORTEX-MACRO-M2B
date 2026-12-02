@@ -23,7 +23,8 @@ use vortex_macro_m2b::adapters::mock_broker::{
 };
 use vortex_macro_m2b::adapters::telegram::redact_secrets;
 use vortex_macro_m2b::application::cycle_runner::{
-    build_client_order_id, is_first_trading_day_of_month, run_cycle, AppError, CycleOptions,
+    build_client_order_id, is_first_trading_day_of_month, reconcile_pending_orders, run_cycle,
+    AppError, CycleOptions,
 };
 use vortex_macro_m2b::application::safety_lock::{
     validate_alpaca_base_url, verify_live_safety_lock, LiveLockContext, RunMode, SafetyLockError,
@@ -42,8 +43,8 @@ use vortex_macro_m2b::domain::types::{
     DomainError, OrderType, RawBar, Side, StrategyConfig, UniverseProfile,
 };
 use vortex_macro_m2b::ports::{
-    BrokerPort, BrokerPosition, LimitOrderRequest, MarketClock, MarketSeries, PortError,
-    StateStorePort, TradingCalendarDay,
+    BrokerOrder, BrokerPort, BrokerPosition, LimitOrderRequest, MarketClock, MarketSeries,
+    PersistedState, PortError, StateStorePort, TradingCalendarDay,
 };
 
 #[test]
@@ -551,8 +552,8 @@ fn chaos_monthly_cycle_idempotency_limit_orders_never_notional_and_ibit_halt_e2e
         live_unlock_file_present: false,
         alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
         initial_capital_usd: 2_000.0,
-        poll_max_attempts: 3,
-        poll_interval_ms: 0,
+        fill_poll_attempts: 3,
+        fill_poll_interval_ms: 0,
     };
 
     let outcome_1 = run_cycle(&opts, Some(&broker), &market, &store, &notifier)?;
@@ -722,8 +723,8 @@ fn chaos_monthly_cycle_idempotency_limit_orders_never_notional_and_ibit_halt_e2e
         live_unlock_file_present: false,
         alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
         initial_capital_usd: 2_000.0,
-        poll_max_attempts: 3,
-        poll_interval_ms: 0,
+        fill_poll_attempts: 3,
+        fill_poll_interval_ms: 0,
     };
 
     let halt_res = run_cycle(
@@ -841,8 +842,8 @@ fn chaos_buy_limit_collar_never_exceeds_cash_buying_power() -> Result<(), Box<dy
         live_unlock_file_present: false,
         alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
         initial_capital_usd: 2_000.0,
-        poll_max_attempts: 3,
-        poll_interval_ms: 0,
+        fill_poll_attempts: 3,
+        fill_poll_interval_ms: 0,
     };
 
     let outcome = run_cycle(&opts, Some(&broker), &market, &store, &notifier)?;
@@ -930,8 +931,8 @@ fn chaos_buy_limit_collar_never_exceeds_cash_buying_power() -> Result<(), Box<dy
         live_unlock_file_present: false,
         alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
         initial_capital_usd: 2_000.0,
-        poll_max_attempts: 3,
-        poll_interval_ms: 0,
+        fill_poll_attempts: 3,
+        fill_poll_interval_ms: 0,
     };
     let stress_store = InMemoryStateStore::new();
     let stress_notifier = RecordingNotifier::new();
@@ -1024,8 +1025,8 @@ fn chaos_market_closed_clock_skips_cleanly_in_winter_est() -> Result<(), Box<dyn
         live_unlock_file_present: false,
         alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
         initial_capital_usd: 2_000.0,
-        poll_max_attempts: 3,
-        poll_interval_ms: 0,
+        fill_poll_attempts: 3,
+        fill_poll_interval_ms: 0,
     };
 
     let outcome = run_cycle(&opts, Some(&broker), &market, &store, &notifier)?;
@@ -1104,8 +1105,8 @@ fn chaos_cold_start_aborts_on_untracked_broker_positions() -> Result<(), Box<dyn
         live_unlock_file_present: false,
         alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
         initial_capital_usd: 2_000.0,
-        poll_max_attempts: 3,
-        poll_interval_ms: 0,
+        fill_poll_attempts: 3,
+        fill_poll_interval_ms: 0,
     };
 
     let res = run_cycle(&opts, Some(&broker), &market, &empty_store, &notifier);
@@ -1140,6 +1141,341 @@ fn chaos_cold_start_aborts_on_untracked_broker_positions() -> Result<(), Box<dyn
         empty_store.load_state()?.is_none(),
         "Cold-start abort must NOT create or overwrite state.json"
     );
+
+    Ok(())
+}
+
+#[test]
+fn chaos_async_new_order_polls_and_reconciles_fill_with_zero_drift() -> Result<(), Box<dyn Error>> {
+    let defensive_specs = [
+        ("VOO", 420.0, -0.0006),
+        ("TLT", 95.0, -0.0005),
+        ("GLDM", 42.0, -0.0006),
+        ("IBIT", 35.0, -0.0010),
+        ("SGOV", 100.0, 0.00018),
+    ];
+    let (broker, market, exec_date) = build_e2e_fixtures(defensive_specs, 1.001)?;
+    broker.set_auto_fill(false)?;
+    // Return status="new" on submit_limit_order and flip to "filled" on 2nd get_order_by_client_id
+    broker.set_fill_after_polls(Some(2))?;
+
+    let store = InMemoryStateStore::new();
+    let notifier = RecordingNotifier::new();
+    let opts = CycleOptions {
+        mode: RunMode::Paper,
+        universe: UniverseProfile::LowTer,
+        config: StrategyConfig::default(),
+        today_ny: exec_date,
+        force_cycle_for_paper_test: false,
+        confirm_live_capital: false,
+        env_allow_live_trading: None,
+        live_unlock_file_present: false,
+        alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
+        initial_capital_usd: 2_000.0,
+        fill_poll_attempts: 5,
+        fill_poll_interval_ms: 0,
+    };
+
+    let outcome = run_cycle(&opts, Some(&broker), &market, &store, &notifier)?;
+    assert!(outcome.executed);
+    assert_eq!(outcome.drift_1e8, 0);
+    assert_eq!(outcome.submitted_orders.len(), 1);
+    assert_eq!(outcome.submitted_orders[0].symbol, "SGOV");
+    assert_eq!(outcome.submitted_orders[0].status, "filled");
+    assert!(outcome.submitted_orders[0].filled_qty > 0.0);
+
+    let expected_cid = build_client_order_id(&exec_date.year_month(), "CASH_SWEEP_BUY", "SGOV");
+    let persisted = store
+        .load_state()?
+        .ok_or("async polled fill must persist state")?;
+    let sgov_qty_1e8 = persisted
+        .ledger
+        .positions
+        .get("SGOV")
+        .map_or(0, |p| p.qty_1e8);
+    assert!(
+        sgov_qty_1e8 > 0,
+        "SGOV qty must be > 0 after polled fill, got {sgov_qty_1e8}"
+    );
+    assert!(
+        persisted.pending_client_order_ids.is_empty(),
+        "Filled order must not remain in pending_client_order_ids: {:?}",
+        persisted.pending_client_order_ids
+    );
+    assert_eq!(persisted.applied_client_order_ids, vec![expected_cid.clone()]);
+
+    let audits = store.audit_entries()?;
+    let fill_entry = audits
+        .iter()
+        .find(|e| e.event == "ORDER_FILL")
+        .ok_or("expected ORDER_FILL audit entry")?;
+    assert_eq!(fill_entry.drift_1e8, 0);
+    assert_eq!(
+        fill_entry.details.get("cid").and_then(serde_json::Value::as_str),
+        Some(expected_cid.as_str())
+    );
+    assert_eq!(
+        fill_entry.checksum_fnv1a64,
+        fill_entry.compute_checksum_hex()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn chaos_pending_order_timeout_reconciles_idempotently_on_next_run() -> Result<(), Box<dyn Error>> {
+    let defensive_specs = [
+        ("VOO", 420.0, -0.0006),
+        ("TLT", 95.0, -0.0005),
+        ("GLDM", 42.0, -0.0006),
+        ("IBIT", 35.0, -0.0010),
+        ("SGOV", 100.0, 0.00018),
+    ];
+    let (broker, market, exec_date) = build_e2e_fixtures(defensive_specs, 1.001)?;
+    broker.set_auto_fill(false)?;
+
+    let store = InMemoryStateStore::new();
+    let notifier = RecordingNotifier::new();
+    let opts = CycleOptions {
+        mode: RunMode::Paper,
+        universe: UniverseProfile::LowTer,
+        config: StrategyConfig::default(),
+        today_ny: exec_date,
+        force_cycle_for_paper_test: false,
+        confirm_live_capital: false,
+        env_allow_live_trading: None,
+        live_unlock_file_present: false,
+        alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
+        initial_capital_usd: 2_000.0,
+        fill_poll_attempts: 3,
+        fill_poll_interval_ms: 0,
+    };
+
+    // 1. Order remains "new" past poll budget -> saved as pending, ledger has 0 SGOV
+    let outcome = run_cycle(&opts, Some(&broker), &market, &store, &notifier)?;
+    assert!(outcome.executed);
+    assert_eq!(outcome.drift_1e8, 0);
+    assert_eq!(outcome.submitted_orders.len(), 1);
+    assert_eq!(outcome.submitted_orders[0].status, "new");
+
+    let cid = build_client_order_id(&exec_date.year_month(), "CASH_SWEEP_BUY", "SGOV");
+    let st_after_submit = store
+        .load_state()?
+        .ok_or("state must be persisted when order times out pending")?;
+    assert_eq!(st_after_submit.pending_client_order_ids, vec![cid.clone()]);
+    assert!(st_after_submit.applied_client_order_ids.is_empty());
+    assert_eq!(
+        st_after_submit
+            .ledger
+            .positions
+            .get("SGOV")
+            .map_or(0, |p| p.qty_1e8),
+        0
+    );
+    assert!(
+        store
+            .audit_entries()?
+            .iter()
+            .any(|e| e.event == "ORDER_PENDING"),
+        "expected ORDER_PENDING audit entry"
+    );
+
+    // 2. Order fills out-of-band on the broker seconds later
+    let filled_ord = broker.fill_open_order(&cid, None)?;
+    assert_eq!(filled_ord.status, "filled");
+    assert!(filled_ord.filled_qty > 0.0);
+
+    // Clone pending state to also verify auto-reconcile on closed-clock run_cycle
+    let closed_clock_store = InMemoryStateStore::with_state(st_after_submit);
+
+    // 3. Call reconcile_pending_orders TWICE consecutively -> applies fill EXACTLY ONCE
+    let rep1 = reconcile_pending_orders(RunMode::Paper, exec_date, &broker, &store)?;
+    assert!(rep1.state_present);
+    assert!(rep1.state_modified);
+    assert_eq!(rep1.reconciled_fills, 1);
+    assert_eq!(rep1.still_pending, 0);
+    assert_eq!(rep1.drift_1e8, 0);
+    assert!(rep1.max_qty_diff < 1e-8);
+    assert!(rep1.cash_within_tolerance);
+
+    let rep2 = reconcile_pending_orders(RunMode::Paper, exec_date, &broker, &store)?;
+    assert!(rep2.state_present);
+    assert!(!rep2.state_modified, "2nd reconcile must be an idempotent no-op");
+    assert_eq!(rep2.reconciled_fills, 0);
+    assert_eq!(rep2.still_pending, 0);
+    assert_eq!(rep2.drift_1e8, 0);
+    assert!(rep2.max_qty_diff < 1e-8);
+
+    let final_st = store.load_state()?.ok_or("missing reconciled state")?;
+    assert_eq!(final_st.ledger.orders.len(), 1);
+    assert!(final_st.pending_client_order_ids.is_empty());
+    assert_eq!(final_st.applied_client_order_ids, vec![cid]);
+    let broker_sgov = broker
+        .list_positions()?
+        .into_iter()
+        .find(|p| p.symbol == "SGOV")
+        .map_or(0.0, |p| p.qty);
+    let ledger_sgov = final_st
+        .ledger
+        .positions
+        .get("SGOV")
+        .map_or(0.0, |p| (p.qty_1e8 as f64) / 100_000_000.0);
+    assert!(ledger_sgov > 0.0);
+    assert!(
+        (ledger_sgov - broker_sgov).abs() < 1e-8,
+        "LDGR_QTY ({ledger_sgov}) != ALPC_QTY ({broker_sgov})"
+    );
+    assert_eq!(
+        store
+            .audit_entries()?
+            .iter()
+            .filter(|e| e.event == "ORDER_FILL_RECONCILED")
+            .count(),
+        1
+    );
+
+    // 4. Verify run_cycle auto-reconciles pending orders BEFORE clock.is_open check
+    broker.set_clock(MarketClock {
+        is_open: false,
+        timestamp_utc: "2026-12-02T22:00:00Z".to_owned(),
+        next_open_utc: "2026-12-03T14:30:00Z".to_owned(),
+        next_close_utc: "2026-12-03T21:00:00Z".to_owned(),
+    })?;
+    let closed_outcome = run_cycle(&opts, Some(&broker), &market, &closed_clock_store, &notifier)?;
+    assert!(!closed_outcome.executed);
+    assert_eq!(
+        closed_outcome.skipped_reason.as_deref(),
+        Some("MARKET_CLOSED_PRE_OR_POST_SESSION")
+    );
+    let auto_reconciled = closed_clock_store
+        .load_state()?
+        .ok_or("missing auto-reconciled state")?;
+    assert_eq!(auto_reconciled.ledger.orders.len(), 1);
+    assert!(auto_reconciled.pending_client_order_ids.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn chaos_legacy_v010_state_recovers_filled_order_via_reconcile_pending()
+-> Result<(), Box<dyn Error>> {
+    // Exact Tokio v0.1.0 state.json schema (no pending_client_order_ids / applied_client_order_ids)
+    let legacy_json = r#"{
+  "schema_version": "1.0.0",
+  "universe": "LowTer",
+  "last_rebalance_month": "2026-12",
+  "last_signal_date": "2026-11-30",
+  "last_exec_date": "2026-12-02",
+  "first_paper_run_date": { "year": 2026, "month": 12, "day": 2 },
+  "ledger": {
+    "initial_capital_1e8": 200000000000,
+    "cash_settled_1e8": 200000000000,
+    "cash_unsettled_1e8": 0,
+    "unsettled_lots": [],
+    "div_receivables": [],
+    "positions": {},
+    "realized_pnl_1e8": 0,
+    "cum_div_net_1e8": 0,
+    "cum_fees_1e8": 0,
+    "round_resid_1e8": 0,
+    "orders": [],
+    "max_abs_drift_1e8": 0
+  },
+  "submitted_client_order_ids": [
+    "VORTEX-202612-CASH_SWEEP_BUY-SGOV"
+  ],
+  "last_target_weights": {
+    "GLDM": 0.0,
+    "IBIT": 0.0,
+    "TLT": 0.0,
+    "VOO": 0.0
+  }
+}"#;
+    let legacy_state: PersistedState = serde_json::from_str(legacy_json)?;
+    assert!(legacy_state.pending_client_order_ids.is_empty());
+    assert!(legacy_state.applied_client_order_ids.is_empty());
+
+    let store = InMemoryStateStore::with_state(legacy_state);
+    let broker = MockBroker::new_default_paper(6.90);
+    let mut acct = broker.get_account()?;
+    acct.cash_usd = 6.90;
+    acct.non_marginable_buying_power_usd = 6.90;
+    acct.buying_power_usd = 6.90;
+    acct.equity_usd = 6.90 + 19.84569 * 100.43;
+    broker.set_account(acct)?;
+    broker.set_position(BrokerPosition {
+        symbol: "SGOV".to_owned(),
+        qty: 19.84569,
+        market_value_usd: 19.84569 * 100.43,
+        cost_basis_usd: 1993.10,
+        current_price_usd: 100.43,
+    })?;
+
+    broker.seed_order(BrokerOrder {
+        id: "ALP-SGOV-20261202".to_owned(),
+        client_order_id: "VORTEX-202612-CASH_SWEEP_BUY-SGOV".to_owned(),
+        symbol: "SGOV".to_owned(),
+        side: Side::Buy,
+        status: "filled".to_owned(),
+        qty_requested: 19.84569,
+        filled_qty: 19.84569,
+        filled_avg_price: Some(100.43),
+        limit_price: Some(100.58),
+        submitted_at: Some("2026-12-02T14:31:02.100Z".to_owned()),
+        filled_at: Some("2026-12-02T14:31:04.250Z".to_owned()),
+    })?;
+    // External non-VORTEX manual order must be strictly ignored
+    broker.seed_order(BrokerOrder {
+        id: "ALP-MANUAL-1".to_owned(),
+        client_order_id: "MANUAL-EXTERNAL-ORDER-1".to_owned(),
+        symbol: "SPY".to_owned(),
+        side: Side::Buy,
+        status: "filled".to_owned(),
+        qty_requested: 1.0,
+        filled_qty: 1.0,
+        filled_avg_price: Some(500.00),
+        limit_price: Some(501.00),
+        submitted_at: Some("2026-12-02T14:35:00Z".to_owned()),
+        filled_at: Some("2026-12-02T14:35:01Z".to_owned()),
+    })?;
+
+    let today_ny = IsoDate::parse("2026-12-02")?;
+    let rep1 = reconcile_pending_orders(RunMode::Paper, today_ny, &broker, &store)?;
+    assert!(rep1.state_present);
+    assert!(rep1.state_modified);
+    assert_eq!(rep1.reconciled_fills, 1);
+    assert_eq!(rep1.still_pending, 0);
+    assert_eq!(rep1.drift_1e8, 0);
+    assert!(rep1.cash_within_tolerance);
+    assert!(rep1.max_qty_diff < 1e-8);
+
+    // Repeating reconciliation must be strictly idempotent
+    let rep2 = reconcile_pending_orders(RunMode::Paper, today_ny, &broker, &store)?;
+    assert!(!rep2.state_modified);
+    assert_eq!(rep2.reconciled_fills, 0);
+    assert_eq!(rep2.drift_1e8, 0);
+
+    let recovered = store.load_state()?.ok_or("missing recovered state")?;
+    assert_eq!(recovered.first_paper_run_date, Some(today_ny));
+    assert_eq!(recovered.last_rebalance_month.as_deref(), Some("2026-12"));
+    assert_eq!(
+        recovered.ledger.positions.get("SGOV").map(|p| p.qty_1e8),
+        Some(1_984_569_000)
+    );
+    assert!(
+        !recovered.ledger.positions.contains_key("SPY"),
+        "External manual order must never be applied to VORTEX ledger"
+    );
+    let ledger_cash = (recovered.ledger.total_cash_1e8() as f64) / 100_000_000.0;
+    assert!(
+        (ledger_cash - 6.90).abs() <= 0.01,
+        "Expected recovered cash ~ $6.90, got {ledger_cash:.6}"
+    );
+    assert_eq!(
+        recovered.applied_client_order_ids,
+        vec!["VORTEX-202612-CASH_SWEEP_BUY-SGOV".to_owned()]
+    );
+    assert!(recovered.pending_client_order_ids.is_empty());
 
     Ok(())
 }
@@ -1215,8 +1551,8 @@ fn chaos_live_safety_lock_enforces_30_day_paper_burn_in() -> Result<(), Box<dyn 
         live_unlock_file_present: false,
         alpaca_base_url: PAPER_ALPACA_BASE_URL.to_owned(),
         initial_capital_usd: 2_000.0,
-        poll_max_attempts: 3,
-        poll_interval_ms: 0,
+        fill_poll_attempts: 3,
+        fill_poll_interval_ms: 0,
     };
     let paper_out = run_cycle(&paper_opts, Some(&broker), &market, &store, &notifier)?;
     assert!(paper_out.executed);
@@ -1241,8 +1577,8 @@ fn chaos_live_safety_lock_enforces_30_day_paper_burn_in() -> Result<(), Box<dyn 
         live_unlock_file_present: true,
         alpaca_base_url: LIVE_ALPACA_BASE_URL.to_owned(),
         initial_capital_usd: 2_000.0,
-        poll_max_attempts: 3,
-        poll_interval_ms: 0,
+        fill_poll_attempts: 3,
+        fill_poll_interval_ms: 0,
     };
     let live_res_29 = run_cycle(&live_opts_29, Some(&broker), &market, &store, &notifier);
     assert!(

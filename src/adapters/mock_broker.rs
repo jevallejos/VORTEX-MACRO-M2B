@@ -25,10 +25,14 @@ struct MockBrokerInner {
     activities: Vec<CorporateActivity>,
     orders_by_id: BTreeMap<String, BrokerOrder>,
     orders_by_client_id: BTreeMap<String, String>,
+    order_insertion_order: Vec<String>,
     submitted_requests: Vec<LimitOrderRequest>,
     submitted_raw_json: Vec<serde_json::Value>,
     reject_next_order: Option<String>,
     auto_fill: bool,
+    fill_after_polls: Option<usize>,
+    poll_counts: BTreeMap<String, usize>,
+    open_buy_holds: BTreeMap<String, f64>,
     next_order_seq: u64,
 }
 
@@ -82,10 +86,14 @@ impl MockBroker {
             activities: Vec::new(),
             orders_by_id: BTreeMap::new(),
             orders_by_client_id: BTreeMap::new(),
+            order_insertion_order: Vec::new(),
             submitted_requests: Vec::new(),
             submitted_raw_json: Vec::new(),
             reject_next_order: None,
             auto_fill: true,
+            fill_after_polls: None,
+            poll_counts: BTreeMap::new(),
+            open_buy_holds: BTreeMap::new(),
             next_order_seq: 1,
         };
         Self {
@@ -145,6 +153,48 @@ impl MockBroker {
     pub fn set_auto_fill(&self, auto_fill: bool) -> Result<(), PortError> {
         let mut g = self.inner.lock().map_err(|_| Self::lock_err("set_auto_fill"))?;
         g.auto_fill = auto_fill;
+        Ok(())
+    }
+
+    pub fn set_fill_after_polls(&self, polls: Option<usize>) -> Result<(), PortError> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| Self::lock_err("set_fill_after_polls"))?;
+        g.fill_after_polls = polls;
+        Ok(())
+    }
+
+    pub fn fill_open_order(
+        &self,
+        client_order_id: &str,
+        fill_price_override: Option<f64>,
+    ) -> Result<BrokerOrder, PortError> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| Self::lock_err("fill_open_order"))?;
+        let oid = g
+            .orders_by_client_id
+            .get(client_order_id)
+            .cloned()
+            .ok_or_else(|| PortError::BrokerRejected {
+                code: Some("ORDER_NOT_FOUND".to_string()),
+                message: format!("mock order with client_order_id '{client_order_id}' not found"),
+            })?;
+        apply_mock_fill(&mut g, &oid, fill_price_override)
+    }
+
+    pub fn seed_order(&self, order: BrokerOrder) -> Result<(), PortError> {
+        let mut g = self.inner.lock().map_err(|_| Self::lock_err("seed_order"))?;
+        if !order.client_order_id.is_empty() {
+            g.orders_by_client_id
+                .insert(order.client_order_id.clone(), order.id.clone());
+        }
+        if !g.orders_by_id.contains_key(&order.id) {
+            g.order_insertion_order.push(order.id.clone());
+        }
+        g.orders_by_id.insert(order.id.clone(), order);
         Ok(())
     }
 
@@ -251,14 +301,31 @@ impl BrokerPort for MockBroker {
         &self,
         client_order_id: &str,
     ) -> Result<Option<BrokerOrder>, PortError> {
-        let g = self
+        let mut g = self
             .inner
             .lock()
             .map_err(|_| Self::lock_err("get_order_by_client_id"))?;
-        match g.orders_by_client_id.get(client_order_id) {
-            Some(oid) => Ok(g.orders_by_id.get(oid).cloned()),
-            None => Ok(None),
+        let Some(oid) = g.orders_by_client_id.get(client_order_id).cloned() else {
+            return Ok(None);
+        };
+        let is_open = g
+            .orders_by_id
+            .get(&oid)
+            .is_some_and(|ord| is_mock_open_status(&ord.status));
+        if is_open {
+            if let Some(target_polls) = g.fill_after_polls {
+                let count = g
+                    .poll_counts
+                    .entry(client_order_id.to_string())
+                    .or_insert(0);
+                *count += 1;
+                if *count >= target_polls.max(1) {
+                    let filled = apply_mock_fill(&mut g, &oid, None)?;
+                    return Ok(Some(filled));
+                }
+            }
         }
+        Ok(g.orders_by_id.get(&oid).cloned())
     }
 
     fn submit_limit_order(&self, req: &LimitOrderRequest) -> Result<BrokerOrder, PortError> {
@@ -320,80 +387,41 @@ impl BrokerPort for MockBroker {
         g.next_order_seq += 1;
         let order_id = format!("MOCK-ORD-{seq:06}");
         let sym = req.symbol.trim().to_ascii_uppercase();
-
-        let (status, filled_qty, filled_avg_price) = if g.auto_fill {
-            let fill_px = match g.quotes.get(&sym) {
-                Some(q) => match req.side {
-                    Side::Buy => q.ask.min(limit_px),
-                    Side::Sell => q.bid.max(limit_px),
-                },
-                None => limit_px,
-            };
-            let notional = qty * fill_px;
-            match req.side {
-                Side::Buy => {
-                    g.account.cash_usd -= notional;
-                    g.account.non_marginable_buying_power_usd =
-                        (g.account.non_marginable_buying_power_usd - notional).max(0.0);
-                    g.account.buying_power_usd =
-                        (g.account.buying_power_usd - notional).max(0.0);
-                    let pos = g.positions.entry(sym.clone()).or_insert(BrokerPosition {
-                        symbol: sym.clone(),
-                        qty: 0.0,
-                        market_value_usd: 0.0,
-                        cost_basis_usd: 0.0,
-                        current_price_usd: fill_px,
-                    });
-                    pos.qty += qty;
-                    pos.cost_basis_usd += notional;
-                    pos.current_price_usd = fill_px;
-                    pos.market_value_usd = pos.qty * fill_px;
-                }
-                Side::Sell => {
-                    g.account.cash_usd += notional;
-                    g.account.non_marginable_buying_power_usd += notional;
-                    g.account.buying_power_usd += notional;
-                    if let Some(pos) = g.positions.get_mut(&sym) {
-                        let frac = if pos.qty > 0.0 {
-                            (qty / pos.qty).clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        pos.cost_basis_usd *= 1.0 - frac;
-                        pos.qty = (pos.qty - qty).max(0.0);
-                        pos.current_price_usd = fill_px;
-                        pos.market_value_usd = pos.qty * fill_px;
-                    }
-                }
-            }
-            ("filled".to_string(), qty, Some(fill_px))
-        } else {
-            if req.side == Side::Buy {
-                let limit_hold = qty * limit_px;
-                g.account.non_marginable_buying_power_usd =
-                    (g.account.non_marginable_buying_power_usd - limit_hold).max(0.0);
-            }
-            ("new".to_string(), 0.0, None)
-        };
+        let auto_fill = g.auto_fill;
+        let submitted_ts = g.clock.timestamp_utc.clone();
 
         let order = BrokerOrder {
             id: order_id.clone(),
             client_order_id: req.client_order_id.clone(),
             symbol: sym,
             side: req.side,
-            status,
+            status: "new".to_string(),
             qty_requested: qty,
-            filled_qty,
-            filled_avg_price,
+            filled_qty: 0.0,
+            filled_avg_price: None,
             limit_price: Some(limit_px),
+            submitted_at: Some(submitted_ts),
+            filled_at: None,
         };
 
         g.submitted_requests.push(req.clone());
         g.submitted_raw_json.push(raw_json);
         g.orders_by_client_id
             .insert(req.client_order_id.clone(), order_id.clone());
-        g.orders_by_id.insert(order_id, order.clone());
-        Ok(order)
+        g.order_insertion_order.push(order_id.clone());
+        g.orders_by_id.insert(order_id.clone(), order.clone());
+
+        if auto_fill {
+            apply_mock_fill(&mut g, &order_id, None)
+        } else {
+            if req.side == Side::Buy {
+                let limit_hold = qty * limit_px;
+                g.account.non_marginable_buying_power_usd =
+                    (g.account.non_marginable_buying_power_usd - limit_hold).max(0.0);
+                g.open_buy_holds.insert(order_id, limit_hold);
+            }
+            Ok(order)
+        }
     }
 
     fn get_order(&self, order_id: &str) -> Result<BrokerOrder, PortError> {
@@ -407,8 +435,35 @@ impl BrokerPort for MockBroker {
             })
     }
 
+    fn list_orders(&self, status: &str, limit: usize) -> Result<Vec<BrokerOrder>, PortError> {
+        let g = self.inner.lock().map_err(|_| Self::lock_err("list_orders"))?;
+        let status_filter = status.trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+        for oid in &g.order_insertion_order {
+            let Some(ord) = g.orders_by_id.get(oid) else {
+                continue;
+            };
+            let matches = match status_filter.as_str() {
+                "" | "all" => true,
+                "open" => is_mock_open_status(&ord.status),
+                "closed" => is_mock_closed_status(&ord.status),
+                other => ord.status.trim().eq_ignore_ascii_case(other),
+            };
+            if matches {
+                out.push(ord.clone());
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn cancel_order(&self, order_id: &str) -> Result<(), PortError> {
         let mut g = self.inner.lock().map_err(|_| Self::lock_err("cancel_order"))?;
+        if let Some(hold) = g.open_buy_holds.remove(order_id) {
+            g.account.non_marginable_buying_power_usd += hold;
+        }
         let ord = g
             .orders_by_id
             .get_mut(order_id)
@@ -419,6 +474,121 @@ impl BrokerPort for MockBroker {
         ord.status = "canceled".to_string();
         Ok(())
     }
+}
+
+fn is_mock_open_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "new" | "accepted" | "pending_new" | "accepted_for_bidding" | "partially_filled"
+    )
+}
+
+fn is_mock_closed_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "filled" | "canceled" | "cancelled" | "expired" | "rejected" | "replaced" | "done_for_day"
+    )
+}
+
+fn apply_mock_fill(
+    g: &mut MockBrokerInner,
+    order_id: &str,
+    fill_price_override: Option<f64>,
+) -> Result<BrokerOrder, PortError> {
+    let order = g
+        .orders_by_id
+        .get(order_id)
+        .cloned()
+        .ok_or_else(|| PortError::BrokerRejected {
+            code: Some("ORDER_NOT_FOUND".to_string()),
+            message: format!("mock order '{order_id}' not found"),
+        })?;
+
+    if order.status.trim().eq_ignore_ascii_case("filled") {
+        return Ok(order);
+    }
+
+    let qty = order.qty_requested;
+    let sym = order.symbol.clone();
+    let side = order.side;
+    let limit_px = order.limit_price.unwrap_or(0.0);
+    let fill_px = match fill_price_override {
+        Some(px) => px,
+        None => match g.quotes.get(&sym) {
+            Some(q) => match side {
+                Side::Buy => {
+                    if limit_px > 0.0 {
+                        q.ask.min(limit_px)
+                    } else {
+                        q.ask
+                    }
+                }
+                Side::Sell => {
+                    if limit_px > 0.0 {
+                        q.bid.max(limit_px)
+                    } else {
+                        q.bid
+                    }
+                }
+            },
+            None => limit_px,
+        },
+    };
+
+    if let Some(hold) = g.open_buy_holds.remove(order_id) {
+        g.account.non_marginable_buying_power_usd += hold;
+    }
+
+    let notional = qty * fill_px;
+    match side {
+        Side::Buy => {
+            g.account.cash_usd -= notional;
+            g.account.non_marginable_buying_power_usd =
+                (g.account.non_marginable_buying_power_usd - notional).max(0.0);
+            g.account.buying_power_usd = (g.account.buying_power_usd - notional).max(0.0);
+            let pos = g.positions.entry(sym.clone()).or_insert(BrokerPosition {
+                symbol: sym,
+                qty: 0.0,
+                market_value_usd: 0.0,
+                cost_basis_usd: 0.0,
+                current_price_usd: fill_px,
+            });
+            pos.qty += qty;
+            pos.cost_basis_usd += notional;
+            pos.current_price_usd = fill_px;
+            pos.market_value_usd = pos.qty * fill_px;
+        }
+        Side::Sell => {
+            g.account.cash_usd += notional;
+            g.account.non_marginable_buying_power_usd += notional;
+            g.account.buying_power_usd += notional;
+            if let Some(pos) = g.positions.get_mut(&sym) {
+                let frac = if pos.qty > 0.0 {
+                    (qty / pos.qty).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                pos.cost_basis_usd *= 1.0 - frac;
+                pos.qty = (pos.qty - qty).max(0.0);
+                pos.current_price_usd = fill_px;
+                pos.market_value_usd = pos.qty * fill_px;
+            }
+        }
+    }
+
+    let filled_ts = g.clock.timestamp_utc.clone();
+    let stored = g
+        .orders_by_id
+        .get_mut(order_id)
+        .ok_or_else(|| PortError::BrokerRejected {
+            code: Some("ORDER_NOT_FOUND".to_string()),
+            message: format!("mock order '{order_id}' not found"),
+        })?;
+    stored.status = "filled".to_string();
+    stored.filled_qty = qty;
+    stored.filled_avg_price = Some(fill_px);
+    stored.filled_at = Some(filled_ts);
+    Ok(stored.clone())
 }
 
 /// Deterministic in-memory `MarketDataPort` test double.

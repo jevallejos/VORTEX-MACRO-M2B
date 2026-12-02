@@ -228,6 +228,10 @@ pub struct BrokerOrder {
     pub filled_qty: f64,
     pub filled_avg_price: Option<f64>,
     pub limit_price: Option<f64>,
+    #[serde(default)]
+    pub submitted_at: Option<String>,
+    #[serde(default)]
+    pub filled_at: Option<String>,
 }
 
 /// Raw unadjusted historical daily series plus dividend and split events.
@@ -253,6 +257,10 @@ pub struct PersistedState {
     pub first_paper_run_date: Option<IsoDate>,
     pub ledger: PortfolioLedger,
     pub submitted_client_order_ids: Vec<String>,
+    #[serde(default)]
+    pub pending_client_order_ids: Vec<String>,
+    #[serde(default)]
+    pub applied_client_order_ids: Vec<String>,
     pub last_target_weights: BTreeMap<String, f64>,
 }
 
@@ -311,6 +319,7 @@ pub trait BrokerPort {
     ) -> Result<Option<BrokerOrder>, PortError>;
     fn submit_limit_order(&self, req: &LimitOrderRequest) -> Result<BrokerOrder, PortError>;
     fn get_order(&self, order_id: &str) -> Result<BrokerOrder, PortError>;
+    fn list_orders(&self, status: &str, limit: usize) -> Result<Vec<BrokerOrder>, PortError>;
     fn cancel_order(&self, order_id: &str) -> Result<(), PortError>;
 }
 

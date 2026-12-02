@@ -242,6 +242,14 @@ fn parse_str_field(obj: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
+fn parse_opt_str_field(obj: &serde_json::Value, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 fn parse_side(s: &str, context: &str) -> Result<Side, PortError> {
     match s.trim().to_ascii_lowercase().as_str() {
         "buy" => Ok(Side::Buy),
@@ -265,6 +273,8 @@ fn parse_broker_order(v: &serde_json::Value, context: &str) -> Result<BrokerOrde
         filled_qty: parse_f64_opt(v.get("filled_qty")).unwrap_or(0.0),
         filled_avg_price: parse_f64_opt(v.get("filled_avg_price")),
         limit_price: parse_f64_opt(v.get("limit_price")),
+        submitted_at: parse_opt_str_field(v, "submitted_at"),
+        filled_at: parse_opt_str_field(v, "filled_at"),
     })
 }
 
@@ -548,6 +558,24 @@ impl BrokerPort for AlpacaBrokerClient {
         let url = format!("{}/v2/orders/{order_id}", self.trading_base_url);
         let v = self.get_json(&url, "Alpaca::get_order")?;
         parse_broker_order(&v, "Alpaca::get_order")
+    }
+
+    fn list_orders(&self, status: &str, limit: usize) -> Result<Vec<BrokerOrder>, PortError> {
+        let status_clean = status.trim();
+        let url = format!(
+            "{}/v2/orders?status={status_clean}&limit={limit}&direction=asc",
+            self.trading_base_url
+        );
+        let v = self.get_json(&url, "Alpaca::list_orders")?;
+        let arr = v.as_array().ok_or_else(|| PortError::Serialization {
+            context: "Alpaca::list_orders".to_string(),
+            message: "expected JSON array".to_string(),
+        })?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            out.push(parse_broker_order(item, "Alpaca::list_orders")?);
+        }
+        Ok(out)
     }
 
     fn cancel_order(&self, order_id: &str) -> Result<(), PortError> {

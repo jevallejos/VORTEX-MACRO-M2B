@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # VORTEX-MACRO-M2B Isolated Idempotent Installer for Sniper-Tokio-AWS (User=ubuntu)
-# Strict zero-touch isolation: manages ONLY VORTEX-MACRO-M2B paths, port 8790, and units.
+# Strict zero-touch isolation: manages ONLY VORTEX-MACRO-M2B paths, port 8791, and units.
 
 set -euo pipefail
 
@@ -9,7 +9,8 @@ readonly TARGET_GROUP="ubuntu"
 readonly REPO_URL="https://github.com/jevallejos/VORTEX-MACRO-M2B.git"
 readonly REPO_DIR="/home/${TARGET_USER}/VORTEX-MACRO-M2B"
 readonly RUN_DIR="/home/${TARGET_USER}/vortex-macro-m2b"
-readonly WEB_PORT="8790"
+readonly DEFAULT_WEB_PORT="8791"
+readonly WEB_PORT="${DEFAULT_WEB_PORT}"
 readonly SYSTEMD_DIR="/etc/systemd/system"
 readonly VMACRO_BIN="/usr/local/bin/vmacro"
 
@@ -186,7 +187,7 @@ EOF
 
 atomic_write_stdin "${SYSTEMD_DIR}/vortex-macro-web.service" "0644" "root:root" <<'EOF'
 [Unit]
-Description=VORTEX-MACRO-M2B Read-Only Institutional Web Observatory (127.0.0.1:8790)
+Description=VORTEX-MACRO-M2B Read-Only Institutional Web Observatory (127.0.0.1:8791)
 Wants=network-online.target
 After=network-online.target
 
@@ -195,7 +196,7 @@ Type=simple
 User=ubuntu
 Group=ubuntu
 WorkingDirectory=/home/ubuntu/vortex-macro-m2b
-ExecStart=/usr/bin/python3 /home/ubuntu/vortex-macro-m2b/web/vortex_macro_web.py --run-dir /home/ubuntu/vortex-macro-m2b --port 8790
+ExecStart=/usr/bin/python3 /home/ubuntu/vortex-macro-m2b/web/vortex_macro_web.py --run-dir /home/ubuntu/vortex-macro-m2b --port 8791
 Restart=on-failure
 RestartSec=3
 Nice=19
@@ -226,7 +227,7 @@ readonly ENV_PATH="${RUN_DIR}/.env"
 readonly GOLDEN_PATH="${RUN_DIR}/tests/golden_vectors_v1.json"
 readonly STATE_PATH="${RUN_DIR}/state/state.json"
 readonly AUDIT_LOG_PATH="${RUN_DIR}/state/audit_ledger.jsonl"
-readonly WEB_BASE="http://127.0.0.1:8790"
+readonly WEB_BASE="http://127.0.0.1:8791"
 
 usage() {
     cat <<'USAGE'
@@ -234,6 +235,7 @@ VORTEX-MACRO-M2B Operator CLI (vmacro)
 Usage:
   vmacro health          Run binary --health with .env loaded
   vmacro dry-run         Run causal --dry-run evaluation (zero broker writes)
+  vmacro reconcile       Reconcile pending Alpaca fills into state.json (Drift=0)
   vmacro verify-golden   Verify golden_vectors_v1.json numerical & Drift=0 parity
   vmacro timer           Show systemd timer status and next trigger schedule
   vmacro logs [N]        Show last N journald lines (default: 80) for macro units
@@ -284,6 +286,9 @@ case "${cmd}" in
         ;;
     dry-run)
         exec_as_ubuntu_with_env "'${BIN_PATH}' --dry-run --universe \"\${VORTEX_UNIVERSE:-low-ter}\""
+        ;;
+    reconcile)
+        exec_as_ubuntu_with_env "'${BIN_PATH}' --reconcile-pending --paper --universe \"\${VORTEX_UNIVERSE:-low-ter}\""
         ;;
     verify-golden)
         exec_as_ubuntu_with_env "'${BIN_PATH}' --verify-golden --path '${GOLDEN_PATH}'"

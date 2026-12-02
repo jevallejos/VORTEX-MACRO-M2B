@@ -552,3 +552,202 @@ Ran 18 tests in 1.092s
 
 OK
 ```
+
+---
+
+## 8. Adenda Reconciliación Asíncrona de Fills & Puerto 8791 (Fase 2.1)
+
+Para resolver la desincronización asíncrona medida en Tokio (`2026-12-02`) cuando Alpaca Paper respondió `status="new", filled_qty=0` en `POST /v2/orders` y llenó la orden `VORTEX-202612-CASH_SWEEP_BUY-SGOV` segundos después (`19.84569 @ $100.43`), además de eliminar la colisión del puerto `8790` con `vortex-m2b-web-lab16`, se ejecutó la misión quirúrgica **Fase 2.1** preservando bit a bit todos los archivos congelados `ZERO-TOUCH` (`lab/`, `tests/golden_vectors_v1.json`, `tests/test_lab_invariants.py`, `src/domain/total_return.rs`, `src/domain/yang_zhang.rs`, `src/domain/strategy.rs`, `src/domain/rebalancer.rs`, `src/domain/ledger.rs`).
+
+- **Nuevo binario release auditado**: `target\release\vortex-macro-m2b.exe` (`2,830,848` bytes / `2.70 MiB`)
+- **Nuevo `Binary SHA256`**: `7d0a2846cdbae4cae34084d9a5312de4a702dfce7f2d99ed2418ce75ea13294c`
+- **Veredicto Fase 2.1**: **APROBADO (`0` advertencias Clippy, `21/21` pruebas Rust PASS, `33/33` pruebas Python PASS, `Drift = 0`)**.
+
+### 8.1 Correcciones Quirúrgicas Implementadas
+
+1. **Polling asíncrono de fills y seguimiento idempotente de órdenes** (`src/ports/mod.rs`, `src/adapters/alpaca_client.rs`, `src/adapters/mock_broker.rs`, `src/application/cycle_runner.rs`):
+   - Añadido `BrokerPort::list_orders(&self, status: &str, limit: usize) -> Result<Vec<BrokerOrder>, PortError>` implementado en `AlpacaBrokerClient` (`GET /v2/orders?status={status}&limit={limit}&direction=asc`) y en `MockBroker` (incluyendo control determinista `set_fill_after_polls`, `fill_open_order`, `seed_order` y `submitted_at`/`filled_at`).
+   - Añadidos campos retrocompatibles `#[serde(default)]` en `PersistedState`: `pending_client_order_ids: Vec<String>` y `applied_client_order_ids: Vec<String>`.
+   - `CycleOptions` incorpora `fill_poll_attempts` (`30` en CLI = hasta `15 s`) y `fill_poll_interval_ms` (`500` ms). Tras `submit_limit_order`, `run_cycle` consulta `get_order_by_client_id(&cid)` mientras el estado sea no terminal (`new`, `accepted`, `pending_new`, `accepted_for_bidding`, `partially_filled`).
+   - Si alcanza `status == "filled"` con `filled_qty > 0` y `filled_avg_price > 0`, aplica el fill en `PortfolioLedger`, aserta `Drift_1e8 == 0`, registra `cid` en `applied_client_order_ids` y emite entrada sellada `"ORDER_FILL"` en `audit_ledger.jsonl`; si agota el polling en estado abierto, registra `cid` en `pending_client_order_ids` y emite `"ORDER_PENDING"`.
+
+2. **Reconciliación idempotente automática y CLI `--reconcile-pending`** (`src/application/cycle_runner.rs`, `src/main.rs`):
+   - Implementado `reconcile_pending_orders(...)` invocado automáticamente al inicio de cualquier corrida `--paper`/`--live` (antes de `clock.is_open` y antes de `is_first_trading_day_of_month`) cuando `pending_client_order_ids` no está vacío, y explícitamente mediante `vortex-macro-m2b --reconcile-pending [--paper|--live] [--universe low-ter|classic]`.
+   - Filtra estrictamente órdenes `VORTEX-*` ordenadas cronológicamente (`SELL` antes que `BUY` en empate), aplica cada fill pendiente exactamente una vez (`Drift_1e8 == 0`), limpia terminales sin fill (`ORDER_TERMINAL_NO_FILL`), recupera estados `v0.1.0` heredados sin campos nuevos, compara contra `list_positions()` y `get_account()` tolerando redondeos a centavo (`<= $0.05`) y persiste `state.json` atómicamente solo si hubo cambios.
+
+3. **Puerto `8791`, subcomando `vmacro reconcile` y fix `Next 1st NYSE`** (`deploy/install_tokio_macro.sh`, `web/vortex_macro_web.py`):
+   - Migrado el puerto por defecto del observatorio de `8790` a **`8791`** (`DEFAULT_WEB_PORT="8791"`, `vortex-macro-web.service`, `vmacro`, `web/vortex_macro_web.py`) manteniendo aislamiento `ZERO-TOUCH` sobre `8787`–`8790`.
+   - Añadido subcomando `vmacro reconcile` que carga `.env` y ejecuta `--reconcile-pending --paper --universe "$VORTEX_UNIVERSE"`.
+   - Corregido `Next 1st NYSE` en `_build_clock_block` / `compute_next_first_trading_day_fallback` usando conversión exacta US Eastern (`_utc_to_ny_et`) para avanzar al primer día hábil del mes siguiente cuando hoy es el 1.º día hábil pero el mercado ya cerró (`is_open == False` y `>= 16:00 ET` o `next_open` posterior).
+
+4. **Cobertura adversarial ampliada** (`tests/chaos_and_lifecycle.rs`, `tests/test_web_observatory.py`):
+   - Añadidas `3` pruebas deterministas Rust (`chaos_async_new_order_polls_and_reconciles_fill_with_zero_drift`, `chaos_pending_order_timeout_reconciles_idempotently_on_next_run`, `chaos_legacy_v010_state_recovers_filled_order_via_reconcile_pending`).
+   - Añadida prueba unitaria Python `test_default_port_8791_and_next_first_nyse_advances_after_close` y actualizado el guard `ZERO-TOUCH` para proteger también el puerto `8790`.
+
+### 8.2 Evidencia Verbatim de Compuertas Fase 2.1 (`exit code 0`)
+
+#### 1. `cargo clippy --all-targets -- -D warnings` (`exit code 0`)
+
+```text
+    Checking vortex-macro-m2b v0.1.0 (D:\Desarrollo\VORTEX-MACRO-M2B)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.91s
+```
+
+#### 2. `cargo test -- --test-threads=1` (`21/21` PASS, `exit code 0`)
+
+```text
+   Compiling vortex-macro-m2b v0.1.0 (D:\Desarrollo\VORTEX-MACRO-M2B)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 17.90s
+     Running unittests src\lib.rs (target\debug\deps\vortex_macro_m2b-5d7014e69d509eb7.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\debug\deps\vortex_macro_m2b-536de6d20fcdbab0.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\chaos_and_lifecycle.rs (target\debug\deps\chaos_and_lifecycle-38c1434efcf27f21.exe)
+
+running 15 tests
+test chaos_accounting_drift_1e8_aborts ... ok
+test chaos_async_new_order_polls_and_reconciles_fill_with_zero_drift ... ok
+test chaos_buy_limit_collar_never_exceeds_cash_buying_power ... ok
+test chaos_cold_start_aborts_on_untracked_broker_positions ... ok
+test chaos_double_safety_lock_live_mode ... ok
+test chaos_good_faith_violation_t_plus_1_blocked ... ok
+test chaos_ibit_weekend_gap_minus_20_39_pct_halts_execution ... ok
+test chaos_legacy_v010_state_recovers_filled_order_via_reconcile_pending ... ok
+test chaos_live_safety_lock_enforces_30_day_paper_burn_in ... ok
+test chaos_market_closed_clock_skips_cleanly_in_winter_est ... ok
+test chaos_monthly_cycle_idempotency_limit_orders_never_notional_and_ibit_halt_e2e ... ok
+test chaos_pending_order_timeout_reconciles_idempotently_on_next_run ... ok
+test chaos_ptp_guard_blocks_all_20_forbidden_tickers ... ok
+test chaos_secret_redaction ... ok
+test static_hygiene_src_zero_unwrap_panic_unsafe_and_repo_utf8_lf ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests\golden_parity.rs (target\debug\deps\golden_parity-ab25f978242ff46d.exe)
+
+running 6 tests
+test golden_suite_1_causal_total_return_exact_parity ... ok
+test golden_suite_2_yang_zhang_all_4_windows_exact_parity ... ok
+test golden_suite_3_rebalance_ledger_scale_1e8_bit_for_bit_parity ... ok
+test golden_verifier_entrypoint_passes ... ok
+test std_hash_vectors_nist_and_fnv1a64 ... ok
+test tsmom_rp_strategy_closed_form_parity ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests vortex_macro_m2b
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+#### 3. `cargo build --release` (`exit code 0`)
+
+```text
+   Compiling vortex-macro-m2b v0.1.0 (D:\Desarrollo\VORTEX-MACRO-M2B)
+    Finished `release` profile [optimized] target(s) in 45.24s
+```
+
+- Tamaño: `2,830,848` bytes (`2.70 MiB`)
+- `Binary SHA256`: `7d0a2846cdbae4cae34084d9a5312de4a702dfce7f2d99ed2418ce75ea13294c`
+
+#### 4. `.\target\release\vortex-macro-m2b.exe --verify-golden` (`exit code 0`)
+
+```text
+GOLDEN VECTORS V1 PARITY OK | Drift=0 | schema=1.0.0 | S1_steps=6 (max_diff=1.42e-14) | S2_windows=4 (max_diff=3.47e-16) | S3_events=7 | S3_orders=9
+```
+
+#### 5. `python web/vortex_macro_web.py --self-test` (`exit code 0`)
+
+```text
+SELF-TEST PASS | port=127.0.0.1:61771 | universe=low-ter | pillars=5 | POST=405 | secrets_checked=3
+```
+
+#### 6. `python -m unittest discover -s tests -v` (`33/33` PASS, `exit code 0`)
+
+```text
+test_allowed_non_ptp_universe_passes (test_lab_invariants.TestAntiPTPBarrier.test_allowed_non_ptp_universe_passes) ... ok
+test_forbidden_ptp_tickers_raise (test_lab_invariants.TestAntiPTPBarrier.test_forbidden_ptp_tickers_raise) ... ok
+test_run_backtest_rejects_ptp_in_risky_or_cash (test_lab_invariants.TestAntiPTPBarrier.test_run_backtest_rejects_ptp_in_risky_or_cash) ... ok
+test_adversarial_zero_lookahead_series_and_full_backtests (test_lab_invariants.TestCausalTotalReturn.test_adversarial_zero_lookahead_series_and_full_backtests)
+Radically mutate ALL prices, dividends, and splits strictly AFTER T_cut. ... ok
+test_hand_derived_6day_split_and_dividends_wht15_and_wht30 (test_lab_invariants.TestCausalTotalReturn.test_hand_derived_6day_split_and_dividends_wht15_and_wht30)
+Verify 6-day raw series with 2:1 split and $2.00 dividend @ 15% and 30% WHT. ... ok
+test_reverse_split_1_for_2_bil_no_spurious_jump (test_lab_invariants.TestCausalTotalReturn.test_reverse_split_1_for_2_bil_no_spurious_jump)
+Verify 1:2 reverse split (1.0, 2.0) like BIL 2017-11-30 produces zero jump. ... ok
+test_golden_vectors_v1_exact_recomputation (test_lab_invariants.TestGoldenVectorsAndRepoHygiene.test_golden_vectors_v1_exact_recomputation)
+If tests/golden_vectors_v1.json exists, verify all 3 suites match recomputation. ... ok
+test_repo_hygiene_utf8_no_bom_pure_lf (test_lab_invariants.TestGoldenVectorsAndRepoHygiene.test_repo_hygiene_utf8_no_bom_pure_lf)
+Every .py, .json, .md, .toml, and .gitignore file must be UTF-8 (no BOM) + pure LF. ... ok
+test_multimonth_lifecycle_wht_splits_fees_cash_sweep_invariants (test_lab_invariants.TestScale1E8AccountingInvariants.test_multimonth_lifecycle_wht_splits_fees_cash_sweep_invariants)
+Full lifecycle test across Alpaca (15%/30% WHT) and IBKR (15% WHT & 0% QII). ... ok
+test_negative_accounting_drift_1e8_raises (test_lab_invariants.TestScale1E8AccountingInvariants.test_negative_accounting_drift_1e8_raises)
+Corrupting ledger.cash_settled_1e8 by +1 or -1 (1e-8 USD) must raise AccountingDriftError. ... ok
+test_compute_dsr_monotonicity_and_bounds (test_lab_invariants.TestStatisticalPrimitives.test_compute_dsr_monotonicity_and_bounds)
+Verify DSR in [0, 1], increases with Sharpe, decreases with M, and matches closed form. ... ok
+test_compute_ledoit_wolf_pvalue (test_lab_invariants.TestStatisticalPrimitives.test_compute_ledoit_wolf_pvalue)
+Verify identical series (delta==0, p>0.5), strong alpha (p<0.05), and seed determinism. ... ok
+test_jacobi_eigenvalues_closed_form (test_lab_invariants.TestStatisticalPrimitives.test_jacobi_eigenvalues_closed_form)
+Verify Jacobi eigensolver on tridiagonal 3x3 and equicorrelated 4x4 matrices. ... ok
+test_norm_cdf_and_norm_ppf_accuracy (test_lab_invariants.TestStatisticalPrimitives.test_norm_cdf_and_norm_ppf_accuracy)
+Verify norm_cdf(norm_ppf(p)) == p to < 1e-7 and exact math.erfc identity. ... ok
+test_participation_ratio_closed_form (test_lab_invariants.TestStatisticalPrimitives.test_participation_ratio_closed_form)
+Verify N_eff on Identity (4.0), Rank-1 (1.0), Block-Diagonal (2.0), and rho=0.5 (16/7). ... ok
+test_closed_form_symmetric_and_asymmetric_components (test_lab_invariants.TestYangZhangAnalytical.test_closed_form_symmetric_and_asymmetric_components)
+Compare compute_yang_zhang_components against independent closed-form math. ... ok
+test_ex_date_dividend_and_split_no_spurious_vol_spike (test_lab_invariants.TestYangZhangAnalytical.test_ex_date_dividend_and_split_no_spurious_vol_spike)
+Inject 5% dividend drop AND 2:1 split (same-day and separate-day): YZ vol must not spike. ... ok
+test_volatility_floor_clamping_and_series_warmup (test_lab_invariants.TestYangZhangAnalytical.test_volatility_floor_clamping_and_series_warmup)
+Verify vol_floor=0.05 clamping on near-flat & flat series plus series warmup. ... ok
+test_audit_journal_valid_and_single_field_tamper_detection (test_web_observatory.TestAuditJournalFNV1aIntegrity.test_audit_journal_valid_and_single_field_tamper_detection)
+Valid 2-line journal passes; mutating drift_1e8 or details fails immediately. ... ok
+test_fnv1a64_canonical_vectors_match_rust_golden_parity (test_web_observatory.TestAuditJournalFNV1aIntegrity.test_fnv1a64_canonical_vectors_match_rust_golden_parity)
+Verify standard FNV-1a 64-bit vectors matching tests/golden_parity.rs. ... ok
+test_math_parity_between_web_observatory_and_phase1a_backtest_engine (test_web_observatory.TestAuditJournalFNV1aIntegrity.test_math_parity_between_web_observatory_and_phase1a_backtest_engine)
+P_TR and Yang-Zhang (63d) in web/vortex_macro_web.py must match lab/backtest_engine.py (< 1e-12). ... ok
+test_parse_unadjusted_series_and_tsmom_rp_signals_contract (test_web_observatory.TestAuditJournalFNV1aIntegrity.test_parse_unadjusted_series_and_tsmom_rp_signals_contract)
+Verify Yahoo v8 parsing and TSMOM-RP closed-form signal parity. ... ok
+test_sha256_file_and_exported_constants (test_web_observatory.TestAuditJournalFNV1aIntegrity.test_sha256_file_and_exported_constants)
+Verify sha256_file matches hashlib and required module constants exist. ... ok
+test_installer_bash_syntax_when_bash_available (test_web_observatory.TestLinuxTokioInstallerAndRepoHygiene.test_installer_bash_syntax_when_bash_available)
+Run `bash -n deploy/install_tokio_macro.sh` whenever bash is installed. ... ok
+test_installer_required_structure_hardening_and_vmacro_cli (test_web_observatory.TestLinuxTokioInstallerAndRepoHygiene.test_installer_required_structure_hardening_and_vmacro_cli)
+Installer must include strict bash flags, systemd hardening, port 8791, and vmacro CLI. ... ok
+test_installer_zero_touch_isolation_from_existing_tokio_services (test_web_observatory.TestLinuxTokioInstallerAndRepoHygiene.test_installer_zero_touch_isolation_from_existing_tokio_services)
+Installer must NEVER touch existing Tokio directories, ports 8787-8790, or spot/web services. ... ok
+test_phase2_files_utf8_no_bom_pure_lf (test_web_observatory.TestLinuxTokioInstallerAndRepoHygiene.test_phase2_files_utf8_no_bom_pure_lf)
+All Phase 2 files must be strict UTF-8 (no BOM) with pure LF (zero CR). ... ok
+test_default_port_8791_and_next_first_nyse_advances_after_close (test_web_observatory.TestWebObservatoryLiveEndpointsAndSecretCanaries.test_default_port_8791_and_next_first_nyse_advances_after_close)
+Default observatory port must be 8791 and Next 1st NYSE must advance after market close. ... ok
+test_drain_mode_lock_detected_in_meta (test_web_observatory.TestWebObservatoryLiveEndpointsAndSecretCanaries.test_drain_mode_lock_detected_in_meta)
+Presence of DRAIN_MODE.lock must surface immediately as meta.drain_mode == True. ... ok
+test_live_server_endpoints_invariants_405_and_zero_secret_leaks (test_web_observatory.TestWebObservatoryLiveEndpointsAndSecretCanaries.test_live_server_endpoints_invariants_405_and_zero_secret_leaks)
+Exercise all GET/non-GET endpoints on an isolated temp run_dir with canary secrets. ... ok
+test_ast_parse_and_stdlib_only_imports (test_web_observatory.TestWebObservatoryStaticAndReadOnly.test_ast_parse_and_stdlib_only_imports)
+web/vortex_macro_web.py must parse cleanly and import ONLY Python stdlib modules. ... ok
+test_structural_readonly_no_write_handlers_or_http_mutations (test_web_observatory.TestWebObservatoryStaticAndReadOnly.test_structural_readonly_no_write_handlers_or_http_mutations)
+Enforce read-only structure: no do_POST/PUT/DELETE/PATCH, no Request data/write methods. ... ok
+test_zero_external_cdn_links_in_source (test_web_observatory.TestWebObservatoryStaticAndReadOnly.test_zero_external_cdn_links_in_source)
+Embedded dashboard HTML must have zero external CDN scripts, stylesheets, or fonts. ... ok
+
+----------------------------------------------------------------------
+Ran 33 tests in 2.279s
+
+OK
+SELF-TEST PASS | port=127.0.0.1:61821 | universe=low-ter | pillars=5 | POST=405 | secrets_checked=4
+```
+
+#### 7. Verificación `ZERO-TOUCH` (`git diff e59cc0e -- ...`, salida vacía, `exit code 0`)
+
+```text
+(0 diferencias en lab/, tests/golden_vectors_v1.json, tests/test_lab_invariants.py, src/domain/total_return.rs, src/domain/yang_zhang.rs, src/domain/strategy.rs, src/domain/rebalancer.rs, src/domain/ledger.rs)
+```
