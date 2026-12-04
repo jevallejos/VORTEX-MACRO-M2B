@@ -8,6 +8,9 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vortex_macro_m2b::adapters::alpaca_client::{AlpacaBrokerClient, DEFAULT_ALPACA_DATA_BASE_URL};
+use vortex_macro_m2b::adapters::alpaca_history::{
+    AlpacaMarketDataAdapter, ResilientMarketDataAdapter,
+};
 use vortex_macro_m2b::adapters::file_store::FileStateStore;
 use vortex_macro_m2b::adapters::hash_std::sha256_file;
 use vortex_macro_m2b::adapters::telegram::TelegramNotifier;
@@ -23,7 +26,7 @@ use vortex_macro_m2b::application::safety_lock::{
 use vortex_macro_m2b::domain::date::IsoDate;
 use vortex_macro_m2b::domain::gap_guard::{format_fractional_qty_6dp, format_limit_price_2dp};
 use vortex_macro_m2b::domain::types::{StrategyConfig, UniverseProfile, SCALE_1E8};
-use vortex_macro_m2b::ports::{BrokerPort, StateStorePort};
+use vortex_macro_m2b::ports::{BrokerPort, MarketDataPort, StateStorePort};
 
 const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -344,24 +347,33 @@ fn run_engine_cycle(args: &CliArgs) -> Result<(), AppError> {
     }
 
     let refresh_market = matches!(args.mode, RunMode::Paper | RunMode::Live);
-    let market_data = YahooMarketDataAdapter::new(Some(cache_dir), refresh_market);
+    let yahoo_adapter = YahooMarketDataAdapter::new(Some(cache_dir), refresh_market);
+
+    let alpaca_key_id =
+        env_non_empty("APCA_API_KEY_ID").filter(|v| !v.starts_with("REPLACE_WITH_"));
+    let alpaca_secret =
+        env_non_empty("APCA_API_SECRET_KEY").filter(|v| !v.starts_with("REPLACE_WITH_"));
 
     let mut secrets_to_redact: Vec<String> = Vec::new();
+    let market_data: Box<dyn MarketDataPort> = match (&alpaca_key_id, &alpaca_secret) {
+        (Some(k), Some(s)) => {
+            secrets_to_redact.push(k.clone());
+            secrets_to_redact.push(s.clone());
+            let alpaca_md = AlpacaMarketDataAdapter::new(alpaca_data_url.clone(), k, s)?;
+            Box::new(ResilientMarketDataAdapter::new(alpaca_md, yahoo_adapter))
+        }
+        _ => Box::new(yahoo_adapter),
+    };
+
     let broker_client: Option<AlpacaBrokerClient> = match args.mode {
         RunMode::DryRun => None,
         RunMode::Paper | RunMode::Live => {
-            let key_id = env_non_empty("APCA_API_KEY_ID").ok_or_else(|| {
-                AppError::BrokerPrecondition {
-                    detail: "APCA_API_KEY_ID environment variable is required".to_string(),
-                }
+            let key_id = alpaca_key_id.ok_or_else(|| AppError::BrokerPrecondition {
+                detail: "APCA_API_KEY_ID environment variable is required".to_string(),
             })?;
-            let secret = env_non_empty("APCA_API_SECRET_KEY").ok_or_else(|| {
-                AppError::BrokerPrecondition {
-                    detail: "APCA_API_SECRET_KEY environment variable is required".to_string(),
-                }
+            let secret = alpaca_secret.ok_or_else(|| AppError::BrokerPrecondition {
+                detail: "APCA_API_SECRET_KEY environment variable is required".to_string(),
             })?;
-            secrets_to_redact.push(key_id.clone());
-            secrets_to_redact.push(secret.clone());
             Some(AlpacaBrokerClient::new(
                 args.mode,
                 alpaca_base_url.clone(),
@@ -402,7 +414,7 @@ fn run_engine_cycle(args: &CliArgs) -> Result<(), AppError> {
         .as_ref()
         .map(|c| c as &dyn BrokerPort);
 
-    let outcome = run_cycle(&options, broker_ref, &market_data, &state_store, &notifier)?;
+    let outcome = run_cycle(&options, broker_ref, market_data.as_ref(), &state_store, &notifier)?;
 
     println!(
         "VORTEX-MACRO-M2B | mode={} | universe={} | exec_date={} | signal_date={} | executed={} | Drift={}",

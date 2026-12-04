@@ -90,13 +90,16 @@ _YAHOO_HOSTS: tuple[str, ...] = (
     "query2.finance.yahoo.com",
     "query1.finance.yahoo.com",
 )
-_USER_AGENT: str = (
-    "Mozilla/5.0 (X11; Linux x86_64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
+_USER_AGENT: str = "Mozilla/5.0"
 _ALLOWED_ALPACA_HOSTS: frozenset[str] = frozenset(
     {"paper-api.alpaca.markets", "api.alpaca.markets"}
 )
+_ALLOWED_ALPACA_DATA_HOSTS: frozenset[str] = frozenset({"data.alpaca.markets"})
+DEFAULT_ALPACA_DATA_BASE_URL: str = "https://data.alpaca.markets"
+ALPACA_HISTORY_LOOKBACK_DAYS: int = 900
+ALPACA_SIP_DELAY_MINUTES: int = 20
+ALPACA_CORP_ACTIONS_LOOKAHEAD_DAYS: int = 30
+ALPACA_MAX_PAGINATION_PAGES: int = 64
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
 _REQUIRED_AUDIT_FIELDS: tuple[str, ...] = (
     "timestamp_unix",
@@ -520,6 +523,200 @@ def parse_unadjusted_series(raw_json: dict[str, Any], ticker: str) -> dict[str, 
     }
 
 
+def _parse_alpaca_iso_prefix(raw: Any, symbol: str, field_name: str) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"{symbol}: missing or non-string {field_name}: {raw!r}")
+    s = raw.strip()
+    if len(s) < 10:
+        raise ValueError(f"{symbol}: short {field_name} date string: {s!r}")
+    d_str = s[:10]
+    date.fromisoformat(d_str)
+    return d_str
+
+
+def parse_alpaca_batched_series(
+    symbols: Iterable[str],
+    bars_pages: list[dict[str, Any]],
+    corp_action_pages: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Parse batched Alpaca /v2/stocks/bars (adjustment=raw, feed=sip) & /v1/corporate-actions."""
+    sym_list: list[str] = []
+    seen_syms: set[str] = set()
+    for raw_sym in symbols:
+        if isinstance(raw_sym, str):
+            clean = raw_sym.strip().upper()
+            if clean and clean not in seen_syms:
+                seen_syms.add(clean)
+                sym_list.append(clean)
+    _validate_no_ptp(sym_list)
+
+    bars_by_sym: dict[str, list[dict[str, Any]]] = {sym: [] for sym in sym_list}
+    prev_date_by_sym: dict[str, str] = {}
+    clamped_by_sym: dict[str, int] = {sym: 0 for sym in sym_list}
+    divs_by_sym: dict[str, dict[str, float]] = {sym: {} for sym in sym_list}
+    splits_by_sym: dict[str, dict[str, tuple[int | float, int | float]]] = {
+        sym: {} for sym in sym_list
+    }
+
+    for page in bars_pages:
+        if not isinstance(page, dict) or not isinstance(page.get("bars"), dict):
+            raise ValueError("malformed Alpaca bars payload (missing 'bars' dict)")
+        bars_map: dict[str, Any] = page["bars"]
+        for raw_key, raw_arr in bars_map.items():
+            sym = str(raw_key).strip().upper()
+            if sym not in bars_by_sym or raw_arr is None:
+                continue
+            if not isinstance(raw_arr, list):
+                raise ValueError(f"{sym}: Alpaca bars entry must be a list")
+            for item in raw_arr:
+                if not isinstance(item, dict):
+                    raise ValueError(f"{sym}: Alpaca bar item must be an object")
+                date_str = _parse_alpaca_iso_prefix(item.get("t"), sym, "bar.t")
+                prev_date = prev_date_by_sym.get(sym)
+                if prev_date is not None and date_str <= prev_date:
+                    raise ValueError(
+                        f"{sym}: Alpaca bars duplicate or out-of-order date '{date_str}' after '{prev_date}'"
+                    )
+                prev_date_by_sym[sym] = date_str
+
+                o = item.get("o")
+                h = item.get("h")
+                lo = item.get("l")
+                c = item.get("c")
+                v = item.get("v", 0)
+                if o is None or h is None or lo is None or c is None:
+                    raise ValueError(f"{sym}: missing OHLC field on {date_str}")
+                fo, fh, fl, fc = float(o), float(h), float(lo), float(c)
+                if not (
+                    math.isfinite(fo)
+                    and math.isfinite(fh)
+                    and math.isfinite(fl)
+                    and math.isfinite(fc)
+                    and fo > 0.0
+                    and fh > 0.0
+                    and fl > 0.0
+                    and fc > 0.0
+                ):
+                    raise ValueError(f"{sym}: non-finite or non-positive OHLC on {date_str}")
+
+                clamped_high = max(fh, fo, fc)
+                clamped_low = min(fl, fo, fc)
+                if clamped_high != fh or clamped_low != fl:
+                    clamped_by_sym[sym] += 1
+
+                if not (
+                    clamped_low > 0.0
+                    and clamped_low <= fo <= clamped_high
+                    and clamped_low <= fc <= clamped_high
+                ):
+                    raise ValueError(f"{sym}: invalid clean bar on {date_str}")
+
+                if v is None or not math.isfinite(float(v)) or float(v) < 0.0:
+                    vol = 0
+                else:
+                    vol = int(round(float(v)))
+
+                bars_by_sym[sym].append(
+                    {
+                        "date": date_str,
+                        "open": fo,
+                        "high": clamped_high,
+                        "low": clamped_low,
+                        "close": fc,
+                        "volume": vol,
+                    }
+                )
+
+    seen_action_ids: set[str] = set()
+    for page in corp_action_pages:
+        if not isinstance(page, dict) or "corporate_actions" not in page:
+            raise ValueError(
+                "malformed Alpaca corporate-actions payload (missing 'corporate_actions')"
+            )
+        ca_obj = page.get("corporate_actions")
+        if ca_obj is None:
+            continue
+        if not isinstance(ca_obj, dict):
+            raise ValueError("malformed Alpaca corporate-actions payload ('corporate_actions' not dict)")
+
+        raw_divs = ca_obj.get("cash_dividends")
+        if raw_divs is not None:
+            if not isinstance(raw_divs, list):
+                raise ValueError("Alpaca cash_dividends must be a list")
+            for item in raw_divs:
+                if not isinstance(item, dict):
+                    raise ValueError("Alpaca cash_dividend entry must be an object")
+                sym = str(item.get("symbol") or "").strip().upper()
+                if sym not in divs_by_sym:
+                    continue
+                act_id = item.get("id")
+                if isinstance(act_id, str) and act_id.strip():
+                    clean_id = act_id.strip()
+                    if clean_id in seen_action_ids:
+                        continue
+                    seen_action_ids.add(clean_id)
+                ex_date = _parse_alpaca_iso_prefix(item.get("ex_date"), sym, "cash_dividend.ex_date")
+                rate = item.get("rate")
+                if rate is None:
+                    raise ValueError(f"{sym}: Alpaca cash_dividend on {ex_date} missing rate")
+                frate = float(rate)
+                if not math.isfinite(frate) or frate < 0.0:
+                    raise ValueError(f"{sym}: invalid Alpaca dividend rate {frate} on {ex_date}")
+                if frate > 0.0:
+                    divs_by_sym[sym][ex_date] = divs_by_sym[sym].get(ex_date, 0.0) + frate
+
+        for split_key in ("forward_splits", "reverse_splits"):
+            raw_splits = ca_obj.get(split_key)
+            if raw_splits is None:
+                continue
+            if not isinstance(raw_splits, list):
+                raise ValueError(f"Alpaca {split_key} must be a list")
+            for item in raw_splits:
+                if not isinstance(item, dict):
+                    raise ValueError(f"Alpaca {split_key} entry must be an object")
+                sym = str(item.get("symbol") or "").strip().upper()
+                if sym not in splits_by_sym:
+                    continue
+                act_id = item.get("id")
+                if isinstance(act_id, str) and act_id.strip():
+                    clean_id = act_id.strip()
+                    if clean_id in seen_action_ids:
+                        continue
+                    seen_action_ids.add(clean_id)
+                ex_date = _parse_alpaca_iso_prefix(item.get("ex_date"), sym, f"{split_key}.ex_date")
+                old_rate = item.get("old_rate")
+                new_rate = item.get("new_rate")
+                if old_rate is None or new_rate is None:
+                    raise ValueError(f"{sym}: Alpaca {split_key} on {ex_date} missing ratio")
+                c_old = _clean_split_ratio_val(old_rate)
+                c_new = _clean_split_ratio_val(new_rate)
+                if ex_date in splits_by_sym[sym]:
+                    prev_num, prev_den = splits_by_sym[sym][ex_date]
+                    splits_by_sym[sym][ex_date] = (
+                        _clean_split_ratio_val(float(prev_num) * float(c_new)),
+                        _clean_split_ratio_val(float(prev_den) * float(c_old)),
+                    )
+                else:
+                    splits_by_sym[sym][ex_date] = (c_new, c_old)
+
+    out: dict[str, dict[str, Any]] = {}
+    for sym in sym_list:
+        bars = bars_by_sym[sym]
+        if not bars:
+            continue
+        out[sym] = {
+            "ticker": sym,
+            "bars": bars,
+            "dividends": dict(sorted(divs_by_sym[sym].items())),
+            "splits": dict(sorted(splits_by_sym[sym].items())),
+            "raw_invalid_count": 0,
+            "ohlc_clamped_count": clamped_by_sym[sym],
+            "source": "ALPACA_SIP",
+            "last_date": bars[-1]["date"],
+        }
+    return out
+
+
 def compute_causal_total_return(
     bars: list[dict[str, Any]],
     dividends: dict[str, float],
@@ -922,6 +1119,20 @@ def normalize_alpaca_base_url(raw_url: str | None) -> tuple[str | None, str | No
     return f"https://{host}", host, mode_hint
 
 
+def normalize_alpaca_data_base_url(raw_url: str | None) -> str | None:
+    """Normalize & strictly validate Alpaca Market Data API base URL."""
+    cleaned = (raw_url or DEFAULT_ALPACA_DATA_BASE_URL).strip().rstrip("/")
+    if not cleaned.startswith("https://"):
+        return None
+    parsed = urllib.parse.urlsplit(cleaned)
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_ALPACA_DATA_HOSTS:
+        return None
+    if parsed.path not in ("", "/"):
+        return None
+    return f"https://{host}"
+
+
 def normalize_universe_name(raw: str | None) -> str:
     if not raw:
         return "low-ter"
@@ -1312,6 +1523,163 @@ class ObservatoryService:
             self._alpaca_cache = (now_mono, snapshot)
         return snapshot
 
+    def _extract_alpaca_data_creds(
+        self,
+        env_cfg: dict[str, str] | None,
+    ) -> tuple[str, str, str] | None:
+        if not env_cfg:
+            return None
+        key_id = (env_cfg.get("APCA_API_KEY_ID") or "").strip()
+        secret_key = (env_cfg.get("APCA_API_SECRET_KEY") or "").strip()
+        if (
+            not key_id
+            or not secret_key
+            or key_id.startswith("REPLACE_WITH_")
+            or secret_key.startswith("REPLACE_WITH_")
+        ):
+            return None
+        data_base = normalize_alpaca_data_base_url(env_cfg.get("APCA_DATA_BASE_URL"))
+        if data_base is None:
+            return None
+        return data_base, key_id, secret_key
+
+    def _fetch_alpaca_sip_batch(
+        self,
+        symbols: Iterable[str],
+        env_cfg: dict[str, str] | None,
+        secrets: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        """Batch-fetch 1Day raw SIP bars + corporate actions into RAM cache (0 disk writes)."""
+        sym_list: list[str] = []
+        seen_syms: set[str] = set()
+        for s in symbols:
+            if isinstance(s, str):
+                clean = s.strip().upper()
+                if clean and clean not in seen_syms:
+                    seen_syms.add(clean)
+                    sym_list.append(clean)
+        if not sym_list or self.no_network:
+            return {}
+        _validate_no_ptp(sym_list)
+
+        creds = self._extract_alpaca_data_creds(env_cfg)
+        if creds is None:
+            return {}
+        data_base, key_id, secret_key = creds
+
+        now_mono = time.monotonic()
+        with self._lock:
+            cached_all: dict[str, dict[str, Any]] = {}
+            for sym in sym_list:
+                cached = self._yahoo_cache.get(sym)
+                if cached is not None and now_mono < cached[0]:
+                    cached_all[sym] = cached[1]
+                else:
+                    cached_all.clear()
+                    break
+            if len(cached_all) == len(sym_list):
+                return cached_all
+
+        with self._yahoo_net_lock:
+            recheck_mono = time.monotonic()
+            with self._lock:
+                cached_all = {}
+                for sym in sym_list:
+                    cached = self._yahoo_cache.get(sym)
+                    if cached is not None and recheck_mono < cached[0]:
+                        cached_all[sym] = cached[1]
+                    else:
+                        cached_all.clear()
+                        break
+                if len(cached_all) == len(sym_list):
+                    return cached_all
+
+            now_utc = datetime.now(tz=timezone.utc)
+            today_utc = now_utc.date()
+            start_iso = (today_utc - timedelta(days=ALPACA_HISTORY_LOOKBACK_DAYS)).isoformat()
+            end_iso = (now_utc - timedelta(minutes=ALPACA_SIP_DELAY_MINUTES)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            ca_end_iso = (today_utc + timedelta(days=ALPACA_CORP_ACTIONS_LOOKAHEAD_DAYS)).isoformat()
+            symbols_param = urllib.parse.quote(",".join(sym_list), safe=",")
+            headers = {
+                "APCA-API-KEY-ID": key_id,
+                "APCA-API-SECRET-KEY": secret_key,
+                "Accept": "application/json",
+                "User-Agent": "VORTEX-MACRO-M2B-Observatory/1.0",
+            }
+
+            try:
+                bars_pages: list[dict[str, Any]] = []
+                page_token: str | None = None
+                for _ in range(ALPACA_MAX_PAGINATION_PAGES):
+                    url = (
+                        f"{data_base}/v2/stocks/bars?symbols={symbols_param}"
+                        f"&timeframe=1Day&start={start_iso}&end={end_iso}"
+                        f"&adjustment=raw&feed=sip&limit=10000"
+                    )
+                    if page_token:
+                        url += "&page_token=" + urllib.parse.quote(page_token, safe="")
+                    page = self._http_get_json(url, headers, timeout=8.0)
+                    if not isinstance(page, dict):
+                        raise ValueError("Alpaca bars response is not a JSON object")
+                    bars_pages.append(page)
+                    raw_next = page.get("next_page_token")
+                    next_tok = raw_next.strip() if isinstance(raw_next, str) else ""
+                    if not next_tok:
+                        break
+                    if next_tok == page_token:
+                        raise ValueError("Alpaca bars pagination stalled on repeated token")
+                    page_token = next_tok
+                else:
+                    raise ValueError("Alpaca bars pagination limit exceeded")
+
+                ca_pages: list[dict[str, Any]] = []
+                ca_token: str | None = None
+                for _ in range(ALPACA_MAX_PAGINATION_PAGES):
+                    url = (
+                        f"{data_base}/v1/corporate-actions?symbols={symbols_param}"
+                        f"&types=cash_dividend,forward_split,reverse_split"
+                        f"&start={start_iso}&end={ca_end_iso}&limit=1000"
+                    )
+                    if ca_token:
+                        url += "&page_token=" + urllib.parse.quote(ca_token, safe="")
+                    page = self._http_get_json(url, headers, timeout=8.0)
+                    if not isinstance(page, dict):
+                        raise ValueError("Alpaca corporate-actions response is not a JSON object")
+                    ca_pages.append(page)
+                    raw_next = page.get("next_page_token")
+                    next_tok = raw_next.strip() if isinstance(raw_next, str) else ""
+                    if not next_tok:
+                        break
+                    if next_tok == ca_token:
+                        raise ValueError(
+                            "Alpaca corporate-actions pagination stalled on repeated token"
+                        )
+                    ca_token = next_tok
+                else:
+                    raise ValueError("Alpaca corporate-actions pagination limit exceeded")
+
+                parsed_map = parse_alpaca_batched_series(sym_list, bars_pages, ca_pages)
+                if not parsed_map:
+                    return {}
+
+                expires_at = time.monotonic() + YAHOO_CACHE_TTL_SECS
+                with self._lock:
+                    for sym, parsed in parsed_map.items():
+                        self._yahoo_cache[sym] = (expires_at, parsed)
+                return parsed_map
+            except urllib.error.HTTPError as exc:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                _ = redact_secrets(f"HTTP {exc.code}", secrets)
+                return {}
+            except Exception as exc:
+                _ = redact_secrets(str(exc), secrets)
+                return {}
+
     def _load_market_series(
         self,
         ticker: str,
@@ -1335,7 +1703,6 @@ class ObservatoryService:
                 cache_file = alt_file
 
         disk_series: dict[str, Any] | None = None
-        disk_is_fresh = False
         if cache_file.is_file():
             try:
                 raw_disk = json.loads(cache_file.read_text(encoding="utf-8"))
@@ -1344,12 +1711,10 @@ class ObservatoryService:
                 disk_series["last_date"] = (
                     disk_series["bars"][-1]["date"] if disk_series.get("bars") else None
                 )
-                age_secs = time.time() - cache_file.stat().st_mtime
-                disk_is_fresh = age_secs < DISK_CACHE_SOFT_MAX_AGE_SECS
             except Exception:
                 disk_series = None
 
-        if disk_series is not None and (self.no_network or disk_is_fresh):
+        if disk_series is not None and self.no_network:
             with self._lock:
                 self._yahoo_cache[sym] = (time.monotonic() + YAHOO_CACHE_TTL_SECS, disk_series)
             return disk_series, None
@@ -1805,7 +2170,7 @@ class ObservatoryService:
         persisted = self._load_persisted_state(state_dir)
         journal_info = verify_audit_journal(state_dir / "audit_ledger.jsonl")
 
-        # Load Alpaca snapshot & all 5 daily ETF series concurrently
+        # Load Alpaca snapshot & all 5 daily ETF series (ALPACA_SIP batch primary -> Yahoo -> Disk)
         series_map: dict[str, dict[str, Any]] = {}
         ptr_full_map: dict[str, list[float]] = {}
         yz_full_map: dict[str, list[float | None]] = {}
@@ -1813,14 +2178,19 @@ class ObservatoryService:
         pillar_sources_by_sym: dict[str, str] = {}
         pillar_last_dates: dict[str, str | None] = {}
 
-        with ThreadPoolExecutor(max_workers=len(all_tickers) + 1) as pool:
-            alpaca_fut = pool.submit(self._fetch_alpaca_snapshot, env_cfg, secrets)
-            series_futs = {
-                sym: pool.submit(self._load_market_series, sym, cache_dir, secrets)
+        def _load_universe_series() -> dict[str, tuple[dict[str, Any] | None, str | None]]:
+            if not self.no_network:
+                self._fetch_alpaca_sip_batch(all_tickers, env_cfg, secrets)
+            return {
+                sym: self._load_market_series(sym, cache_dir, secrets)
                 for sym in all_tickers
             }
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            alpaca_fut = pool.submit(self._fetch_alpaca_snapshot, env_cfg, secrets)
+            series_fut = pool.submit(_load_universe_series)
             alpaca_snap = alpaca_fut.result()
-            loaded_series = {sym: fut.result() for sym, fut in series_futs.items()}
+            loaded_series = series_fut.result()
 
         for sym in all_tickers:
             s, _err = loaded_series[sym]
@@ -2166,6 +2536,14 @@ class ObservatoryService:
             cash_symbol = UNIVERSES[universe]["cash"]
 
         cache_dir = self._resolve_path(env_cfg, "VORTEX_CACHE_DIR", "data_cache")
+        if not self.no_network:
+            active_tickers = (*UNIVERSES[universe]["risky"], UNIVERSES[universe]["cash"])
+            batch_syms = (
+                active_tickers
+                if sym in active_tickers
+                else ((sym, cash_symbol) if sym != cash_symbol else (sym,))
+            )
+            self._fetch_alpaca_sip_batch(batch_syms, env_cfg, secrets)
         series, err = self._load_market_series(sym, cache_dir, secrets)
         if series is None or not series.get("bars"):
             return 200, sanitize_value(

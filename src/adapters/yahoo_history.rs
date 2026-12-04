@@ -13,8 +13,8 @@ use crate::domain::ptp_guard::validate_no_ptp;
 use crate::domain::types::RawBar;
 use crate::ports::{MarketDataPort, MarketSeries, PortError};
 
-const YAHOO_HOSTS: [&str; 2] = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"];
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+pub const YAHOO_HOSTS: [&str; 2] = ["query2.finance.yahoo.com", "query1.finance.yahoo.com"];
+pub const USER_AGENT: &str = "Mozilla/5.0";
 
 fn ts_to_date_str(ts: i64, ticker: &str) -> Result<String, PortError> {
     let iso = if ticker.trim().eq_ignore_ascii_case("BTC-USD") {

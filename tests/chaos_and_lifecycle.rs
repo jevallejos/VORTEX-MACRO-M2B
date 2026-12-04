@@ -18,10 +18,15 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use vortex_macro_m2b::adapters::alpaca_history::{
+    build_alpaca_bars_url, build_alpaca_corp_actions_url, compute_alpaca_history_window,
+    parse_alpaca_unadjusted_series, AlpacaMarketDataAdapter, ResilientMarketDataAdapter,
+};
 use vortex_macro_m2b::adapters::mock_broker::{
     InMemoryStateStore, MockBroker, MockMarketData, RecordingNotifier,
 };
 use vortex_macro_m2b::adapters::telegram::redact_secrets;
+use vortex_macro_m2b::adapters::yahoo_history::{USER_AGENT as YAHOO_USER_AGENT, YAHOO_HOSTS};
 use vortex_macro_m2b::application::cycle_runner::{
     build_client_order_id, is_first_trading_day_of_month, reconcile_pending_orders, run_cycle,
     AppError, CycleOptions,
@@ -39,12 +44,14 @@ use vortex_macro_m2b::domain::ledger::{to_1e8_round_half_even, PortfolioLedger};
 use vortex_macro_m2b::domain::ptp_guard::{
     validate_no_ptp, validate_universe_no_ptp, FORBIDDEN_PTP_TICKERS,
 };
+use vortex_macro_m2b::domain::total_return::compute_causal_total_return;
 use vortex_macro_m2b::domain::types::{
     DomainError, OrderType, RawBar, Side, StrategyConfig, UniverseProfile,
 };
+use vortex_macro_m2b::domain::yang_zhang::compute_yang_zhang_components;
 use vortex_macro_m2b::ports::{
-    BrokerOrder, BrokerPort, BrokerPosition, LimitOrderRequest, MarketClock, MarketSeries,
-    PersistedState, PortError, StateStorePort, TradingCalendarDay,
+    BrokerOrder, BrokerPort, BrokerPosition, LimitOrderRequest, MarketClock, MarketDataPort,
+    MarketSeries, PersistedState, PortError, StateStorePort, TradingCalendarDay,
 };
 
 #[test]
@@ -1820,6 +1827,327 @@ fn static_hygiene_src_zero_unwrap_panic_unsafe_and_repo_utf8_lf() -> Result<(), 
         "Encoding / line-ending hygiene violations:\n  {}",
         encoding_violations.join("\n  ")
     );
+
+    Ok(())
+}
+
+#[test]
+fn yahoo_history_uses_query2_first_and_mozilla_5_0_user_agent() {
+    assert_eq!(
+        YAHOO_HOSTS,
+        ["query2.finance.yahoo.com", "query1.finance.yahoo.com"]
+    );
+    assert_eq!(YAHOO_USER_AGENT, "Mozilla/5.0");
+}
+
+#[test]
+fn alpaca_sip_parser_reconstructs_bars_dividends_and_splits_with_exact_tr_parity()
+-> Result<(), Box<dyn Error>> {
+    // 1. Verify anti-403 SIP history window & corporate-actions +30d payable_date lookahead
+    // 2026-12-01T14:31:00Z = 1796135460 (09:31 EST)
+    let now_unix: i64 = 1_796_135_460;
+    let win = compute_alpaca_history_window(now_unix)?;
+    assert_eq!(win.bars_start_iso, "2024-06-14");
+    assert_eq!(win.bars_end_iso, "2026-12-01T14:11:00Z");
+    assert_eq!(win.ca_start_iso, "2024-06-14");
+    assert_eq!(win.ca_end_iso, "2026-12-31");
+
+    let bars_url = build_alpaca_bars_url(
+        "https://data.alpaca.markets",
+        "sgov",
+        &win,
+        Some("tok+page/1=="),
+    );
+    assert!(bars_url.contains("/v2/stocks/bars?symbols=SGOV&timeframe=1Day"));
+    assert!(bars_url.contains("adjustment=raw"));
+    assert!(bars_url.contains("feed=sip"));
+    assert!(bars_url.contains("limit=10000"));
+    assert!(bars_url.contains("page_token=tok%2Bpage%2F1%3D%3D"));
+
+    let ca_url = build_alpaca_corp_actions_url("https://data.alpaca.markets", "SGOV", &win, None);
+    assert!(ca_url.contains("/v1/corporate-actions?symbols=SGOV"));
+    assert!(ca_url.contains("types=cash_dividend,forward_split,reverse_split"));
+    assert!(ca_url.contains("end=2026-12-31"));
+    assert!(ca_url.contains("limit=1000"));
+
+    // 2. SGOV real-world ex-dividend scenario: 65 bars across 2 paginated pages,
+    //    ex_date=2026-12-01, payable_date=2026-12-04, rate=0.323116
+    let start_sgov = IsoDate::parse("2026-09-01")?;
+    let sgov_dates = generate_trading_dates(start_sgov, 65)?;
+    let ex_div_date = sgov_dates[64].format();
+    let div_rate = 0.323116_f64;
+    let net_drop = (1.0 - 0.15) * div_rate;
+
+    let mut sgov_bars_json = Vec::with_capacity(65);
+    let mut prev_c = 100.30_f64;
+    for (idx, dt) in sgov_dates.iter().enumerate() {
+        let (o, h, l, c) = if idx == 64 {
+            let ex_px = prev_c - net_drop;
+            (ex_px, ex_px, ex_px, ex_px)
+        } else {
+            (prev_c, prev_c, prev_c, prev_c)
+        };
+        sgov_bars_json.push(serde_json::json!({
+            "t": format!("{}T05:00:00Z", dt.format()),
+            "o": o,
+            "h": h,
+            "l": l,
+            "c": c,
+            "v": 2_500_000_u64 + (idx as u64) * 100
+        }));
+        prev_c = c;
+    }
+
+    let sgov_pages = vec![
+        serde_json::json!({
+            "bars": { "SGOV": &sgov_bars_json[..32] },
+            "next_page_token": "page-2"
+        }),
+        serde_json::json!({
+            "bars": { "SGOV": &sgov_bars_json[32..] },
+            "next_page_token": null
+        }),
+    ];
+    let sgov_ca_pages = vec![serde_json::json!({
+        "corporate_actions": {
+            "cash_dividends": [{
+                "id": "div-sgov-20261201",
+                "symbol": "SGOV",
+                "ex_date": ex_div_date,
+                "payable_date": "2026-12-04",
+                "process_date": "2026-12-04",
+                "rate": div_rate
+            }],
+            "forward_splits": [],
+            "reverse_splits": []
+        },
+        "next_page_token": null
+    })];
+
+    let sgov_series = parse_alpaca_unadjusted_series("SGOV", &sgov_pages, &sgov_ca_pages)?;
+    assert_eq!(sgov_series.bars.len(), 65);
+    assert!(
+        (sgov_series.dividends.get(&ex_div_date).copied().unwrap_or(0.0) - div_rate).abs() < 1e-12
+    );
+
+    let sgov_ptr = compute_causal_total_return(
+        &sgov_series.bars,
+        &sgov_series.dividends,
+        &sgov_series.splits,
+        0.15,
+    )?;
+    assert!(
+        (sgov_ptr[64] - sgov_ptr[63]).abs() < 1e-12,
+        "After-WHT total return must remain continuous across SGOV ex-div: {} vs {}",
+        sgov_ptr[63],
+        sgov_ptr[64]
+    );
+    let sgov_yz = compute_yang_zhang_components(
+        &sgov_series.bars,
+        &sgov_series.dividends,
+        &sgov_series.splits,
+        0.15,
+        64,
+        63,
+        0.05,
+    )?;
+    assert!(
+        sgov_yz.sigma_yz_annual_raw < 1e-10,
+        "SGOV ex-div drop must not cause false YZ volatility spike, got {}",
+        sgov_yz.sigma_yz_annual_raw
+    );
+    assert!((sgov_yz.sigma_yz_annual - 0.05).abs() < 1e-12);
+
+    // 3. Forward 2:1 split + cash dividend continuity check (raw Alpaca prices halve on ex_date)
+    let split_dates = generate_trading_dates(IsoDate::parse("2025-01-02")?, 65)?;
+    let split_idx = 40usize;
+    let split_date = split_dates[split_idx].format();
+    let div_date = split_dates[50].format();
+    let base_series = make_synthetic_market_series("VOO", &split_dates, 200.0, 0.0);
+
+    let split_bars_json: Vec<serde_json::Value> = base_series
+        .bars
+        .iter()
+        .enumerate()
+        .map(|(idx, b)| {
+            let scale = if idx >= split_idx { 0.5 } else { 1.0 };
+            let div_shift = if idx == 50 { 0.85 * 1.00 } else { 0.0 };
+            serde_json::json!({
+                "t": format!("{}T05:00:00Z", b.date),
+                "o": (b.open * scale - div_shift).max(1.0),
+                "h": (b.high * scale - div_shift).max(1.0),
+                "l": (b.low * scale - div_shift).max(1.0),
+                "c": (b.close * scale - div_shift).max(1.0),
+                "v": b.volume
+            })
+        })
+        .collect();
+    let split_ca_pages = vec![serde_json::json!({
+        "corporate_actions": {
+            "cash_dividends": [{
+                "id": "div-voo-50",
+                "symbol": "VOO",
+                "ex_date": div_date,
+                "rate": 1.00
+            }],
+            "forward_splits": [{
+                "id": "split-voo-40",
+                "symbol": "VOO",
+                "ex_date": split_date,
+                "old_rate": 1.0,
+                "new_rate": 2.0
+            }],
+            "reverse_splits": []
+        },
+        "next_page_token": null
+    })];
+    let split_series = parse_alpaca_unadjusted_series(
+        "VOO",
+        &[serde_json::json!({ "bars": { "VOO": split_bars_json }, "next_page_token": null })],
+        &split_ca_pages,
+    )?;
+    assert_eq!(split_series.splits.get(&split_date), Some(&(2.0, 1.0)));
+    // Raw unadjusted pre-split prices must NOT be retroactively divided by 2
+    assert!((split_series.bars[split_idx - 1].close - base_series.bars[split_idx - 1].close).abs() < 1e-9);
+    let split_ptr = compute_causal_total_return(
+        &split_series.bars,
+        &split_series.dividends,
+        &split_series.splits,
+        0.15,
+    )?;
+    let step_ratio = split_ptr[split_idx] / split_ptr[split_idx - 1];
+    let expected_step_ratio = base_series.bars[split_idx].close / base_series.bars[split_idx - 1].close;
+    assert!(
+        (step_ratio - expected_step_ratio).abs() < 1e-9,
+        "2:1 forward split must preserve P_TR return ({step_ratio} vs {expected_step_ratio})"
+    );
+    let yz_split = compute_yang_zhang_components(
+        &split_series.bars,
+        &split_series.dividends,
+        &split_series.splits,
+        0.15,
+        64,
+        63,
+        0.05,
+    )?;
+    assert!(
+        yz_split.sigma_yz_annual < 0.25,
+        "2:1 forward split must NOT trigger a 100%+ YZ volatility spike, got {}",
+        yz_split.sigma_yz_annual
+    );
+
+    // 4. Reject duplicate dates, out-of-order dates, and non-positive OHLC
+    let dup_payload = vec![serde_json::json!({
+        "bars": {
+            "VOO": [
+                { "t": "2026-12-01T05:00:00Z", "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.5, "v": 10 },
+                { "t": "2026-12-01T05:00:00Z", "o": 100.5, "h": 101.5, "l": 100.0, "c": 101.0, "v": 10 }
+            ]
+        }
+    })];
+    let empty_ca = vec![serde_json::json!({ "corporate_actions": {} })];
+    assert!(matches!(
+        parse_alpaca_unadjusted_series("VOO", &dup_payload, &empty_ca),
+        Err(PortError::DataIntegrity { .. })
+    ));
+
+    let unordered_payload = vec![serde_json::json!({
+        "bars": {
+            "VOO": [
+                { "t": "2026-12-02T05:00:00Z", "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.5, "v": 10 },
+                { "t": "2026-12-01T05:00:00Z", "o": 100.5, "h": 101.5, "l": 100.0, "c": 101.0, "v": 10 }
+            ]
+        }
+    })];
+    assert!(matches!(
+        parse_alpaca_unadjusted_series("VOO", &unordered_payload, &empty_ca),
+        Err(PortError::DataIntegrity { .. })
+    ));
+
+    let non_pos_payload = vec![serde_json::json!({
+        "bars": {
+            "VOO": [
+                { "t": "2026-12-01T05:00:00Z", "o": 100.0, "h": 101.0, "l": 0.0, "c": 100.5, "v": 10 }
+            ]
+        }
+    })];
+    assert!(matches!(
+        parse_alpaca_unadjusted_series("VOO", &non_pos_payload, &empty_ca),
+        Err(PortError::DataIntegrity { .. })
+    ));
+
+    Ok(())
+}
+
+struct FailingPrimaryMarketData {
+    err_message: String,
+}
+
+impl MarketDataPort for FailingPrimaryMarketData {
+    fn fetch_daily_series(&self, ticker: &str) -> Result<MarketSeries, PortError> {
+        Err(PortError::Http {
+            context: format!("FailingPrimary({ticker})"),
+            status: Some(403),
+            message: self.err_message.clone(),
+        })
+    }
+}
+
+#[test]
+fn resilient_market_data_falls_back_from_primary_error_to_secondary_cleanly()
+-> Result<(), Box<dyn Error>> {
+    let canary_key = "PK_CANARY_KEY_ALPHA99";
+    let canary_secret = "SK_CANARY_SECRET_OMEGA77";
+
+    // 1. AlpacaMarketDataAdapter must redact credentials in fmt::Debug
+    let alpaca_adapter =
+        AlpacaMarketDataAdapter::new("https://data.alpaca.markets", canary_key, canary_secret)?;
+    let dbg_str = format!("{alpaca_adapter:?}");
+    assert!(!dbg_str.contains(canary_key));
+    assert!(!dbg_str.contains(canary_secret));
+    assert!(dbg_str.contains("[REDACTED]"));
+
+    // 2. ResilientMarketDataAdapter falls back cleanly from failing primary to secondary MockMarketData
+    let dates = generate_trading_dates(IsoDate::parse("2026-10-01")?, 10)?;
+    let sgov_series = make_synthetic_market_series("SGOV", &dates, 100.0, 0.0002);
+    let mut secondary = MockMarketData::new();
+    secondary.insert(sgov_series.clone());
+
+    let failing_primary = FailingPrimaryMarketData {
+        err_message: redact_secrets(
+            &format!("403 subscription error key={canary_key} secret={canary_secret}"),
+            &[canary_key, canary_secret],
+        ),
+    };
+    let resilient = ResilientMarketDataAdapter::new(failing_primary, secondary.clone());
+    let loaded = resilient.fetch_daily_series("SGOV")?;
+    assert_eq!(loaded, sgov_series);
+
+    // 3. Anti-PTP barrier is enforced even on ResilientMarketDataAdapter
+    let ptp_res = resilient.fetch_daily_series("DBC");
+    assert!(matches!(
+        ptp_res,
+        Err(PortError::Domain(DomainError::PtpViolation { .. }))
+    ));
+
+    // 4. When both fail, composite error remains informative and never leaks secrets
+    let failing_both = ResilientMarketDataAdapter::new(
+        FailingPrimaryMarketData {
+            err_message: redact_secrets(
+                &format!("primary failed with {canary_key}"),
+                &[canary_key, canary_secret],
+            ),
+        },
+        secondary,
+    );
+    let both_err = failing_both
+        .fetch_daily_series("VOO")
+        .err()
+        .ok_or("expected error when both primary and secondary lack VOO")?;
+    let err_txt = both_err.to_string();
+    assert!(!err_txt.contains(canary_key));
+    assert!(!err_txt.contains(canary_secret));
+    assert!(err_txt.contains("alpaca_sip") && err_txt.contains("yahoo_fallback"));
 
     Ok(())
 }

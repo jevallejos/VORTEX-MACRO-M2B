@@ -304,3 +304,20 @@ Para impedir errores `HTTP 429 Too Many Requests` en Yahoo Finance sin perder la
   - `GET /api/audit` añade en la cabecera de la sección `4/6 MATRIZ 5 PILARES A1_4P_TSMOM_RP`: `Data Source    : <source> | LastBar=<YYYY-MM-DD> | Cooldown429=<NONE|hosts>`.
   - El dashboard `/` muestra el estado compacto de fuente, última barra y cooldowns en la cabecera de la matriz de 5 pilares.
 - **Cobertura adversarial (`tests/test_web_observatory.py`)**: `TestYahooAnti429Resilience` añade 3 pruebas deterministas sin red real (`test_yahoo_hosts_prioritize_query2_and_ttl_is_one_hour`, `test_yahoo_429_sets_host_cooldown_and_falls_back_cleanly` y `test_concurrent_yahoo_requests_are_serialized_without_burst`).
+
+---
+
+## 9. Adenda Fase 2.3 (Alpaca SIP Primary + Yahoo Mozilla/5.0 Fallback)
+
+Manteniendo el observatorio web (`web/vortex_macro_web.py`) estrictamente **solo lectura** (`do_GET`, `0` escrituras en disco, `stdlib-only`, cero CDNs), la Fase 2.3 introduce descarga primaria autenticada **Alpaca SIP** con cascada determinista hacia **Yahoo `Mozilla/5.0`** y **caché en disco**:
+
+- **Cargador primario batched `ALPACA_SIP` (`_fetch_alpaca_sip_batch` / `parse_alpaca_batched_series`)**:
+  - Cuando existen credenciales `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` válidas en `.env` y `not self.no_network`, ejecuta una sola consulta batched para los 5 símbolos del universo activo a `/v2/stocks/bars?timeframe=1Day&start={today-900d}&end={now_utc-20m}&adjustment=raw&feed=sip&limit=10000` (siguiendo `next_page_token`) y una sola consulta batched a `/v1/corporate-actions?types=cash_dividend,forward_split,reverse_split&start={today-900d}&end={today+30d}&limit=1000` (siguiendo `next_page_token`).
+  - Reutiliza directamente `compute_causal_total_return`, `compute_yang_zhang_series` y `compute_tsmom_rp_signals`, protegido bajo el lock de red (`_yahoo_net_lock`) y la caché en RAM de 1 hora (`YAHOO_CACHE_TTL_SECS = 3600.0`).
+- **Fallback Yahoo endurecido y prioridad determinista**:
+  - `_USER_AGENT` actualizado a `"Mozilla/5.0"`.
+  - Cadena de prioridad estricta con red habilitada: **`ALPACA_SIP` -> `YAHOO_Q2` -> `YAHOO_Q1` -> `DISK_CACHE`**.
+- **Visibilidad en API y auditoría**:
+  - `/api/state` (`market_data.source`), `/api/series` (`source`) y la sección `4/6` de `/api/audit` exponen `"ALPACA_SIP"` (`Data Source    : ALPACA_SIP | LastBar=<YYYY-MM-DD> | Cooldown429=NONE`).
+- **Cobertura adversarial (`tests/test_web_observatory.py`)**:
+  - Añadidas 2 pruebas offline deterministas: `test_alpaca_sip_primary_loader_parses_bars_and_dividends_without_touching_yahoo` y `test_alpaca_sip_failure_falls_back_to_yahoo_mozilla_then_disk_cache` (`38/38` tests Python PASS).

@@ -751,3 +751,26 @@ SELF-TEST PASS | port=127.0.0.1:61821 | universe=low-ter | pillars=5 | POST=405 
 ```text
 (0 diferencias en lab/, tests/golden_vectors_v1.json, tests/test_lab_invariants.py, src/domain/total_return.rs, src/domain/yang_zhang.rs, src/domain/strategy.rs, src/domain/rebalancer.rs, src/domain/ledger.rs)
 ```
+
+---
+
+## 9. Adenda Fase 2.3 (Alpaca SIP Primary + Yahoo Mozilla/5.0 Fallback)
+
+Para eliminar la dependencia exclusiva de Yahoo Finance en entornos AWS (`HTTP 429` con User-Agent de navegador) preservando intactos bit a bit todos los archivos congelados `ZERO-TOUCH` (`lab/`, `tests/golden_vectors_v1.json`, `tests/test_lab_invariants.py`, `src/domain/total_return.rs`, `src/domain/yang_zhang.rs`, `src/domain/strategy.rs`, `src/domain/rebalancer.rs`, `src/domain/ledger.rs`), se incorporó la capa resiliente de datos históricos **Fase 2.3**:
+
+- **Nuevo binario release auditado**: `target\release\vortex-macro-m2b.exe` (`2,870,272` bytes / `2.74 MiB`)
+- **Nuevo `Binary SHA256`**: `4ce71bd7582e4df3fb067dc055dbc49ec1d2747e9059da9cfd065ec4b0e14f26`
+- **Veredicto Fase 2.3**: **`0` advertencias Clippy, `24/24` pruebas Rust PASS (`18/18` `chaos_and_lifecycle.rs` + `6/6` `golden_parity.rs`), `38/38` pruebas Python PASS, `Drift = 0`**.
+
+### 9.1 Cambios en Adaptadores (`src/adapters/` + `src/main.rs`)
+
+1. **Endurecimiento de `src/adapters/yahoo_history.rs`**:
+   - `YAHOO_HOSTS` prioriza `query2.finance.yahoo.com` antes que `query1.finance.yahoo.com`.
+   - `USER_AGENT` actualizado a `"Mozilla/5.0"`.
+2. **Adaptador primario `AlpacaMarketDataAdapter` y composición `ResilientMarketDataAdapter` (`src/adapters/alpaca_history.rs`, `src/adapters/mod.rs`)**:
+   - Barras diarias crudas (`GET /v2/stocks/bars?...&timeframe=1Day&adjustment=raw&feed=sip&limit=10000` paginado vía `next_page_token`) con ventana segura anti-403 `start = today_utc - 900 días` y `end = now_utc - 20 minutos` (RFC3339 UTC).
+   - Dividendos y splits oficiales (`GET /v1/corporate-actions?...&types=cash_dividend,forward_split,reverse_split&end={today_utc + 30 días}&limit=1000` paginado vía `next_page_token`), mapeando `cash_dividends` por `ex_date` (`rate > 0`) y `forward_splits`/`reverse_splits` por `ex_date` (`new_rate / old_rate`) sin des-ajustar retroactivamente barras ya crudas.
+   - `ResilientMarketDataAdapter<P, S>` conmuta automáticamente del primario (`AlpacaMarketDataAdapter`) al secundario (`YahooMarketDataAdapter`) manteniendo barrera anti-PTP y redacción estricta de credenciales en `Debug` y mensajes de error.
+   - `src/main.rs`: cuando existen credenciales `APCA_API_KEY_ID` y `APCA_API_SECRET_KEY` válidas (en `--paper`, `--live` o `--dry-run`), instancia `ResilientMarketDataAdapter(AlpacaMarketDataAdapter, YahooMarketDataAdapter)`; sin credenciales usa `YahooMarketDataAdapter`.
+3. **Cobertura adversarial (`tests/chaos_and_lifecycle.rs`)**:
+   - Añadidas 3 pruebas deterministas: `yahoo_history_uses_query2_first_and_mozilla_5_0_user_agent`, `alpaca_sip_parser_reconstructs_bars_dividends_and_splits_with_exact_tr_parity` (incluyendo `SGOV ex_date=2026-12-01, rate=0.323116`, `payable_date=2026-12-04` y split `2:1`) y `resilient_market_data_falls_back_from_primary_error_to_secondary_cleanly`.

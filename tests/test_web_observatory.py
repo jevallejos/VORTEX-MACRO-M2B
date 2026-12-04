@@ -1151,12 +1151,13 @@ class TestYahooAnti429Resilience(unittest.TestCase):
         )
 
     def test_yahoo_hosts_prioritize_query2_and_ttl_is_one_hour(self) -> None:
-        """_YAHOO_HOSTS must put query2 first; TTL=3600s, cooldown=1800s, pacing=0.4s."""
+        """_YAHOO_HOSTS must put query2 first; _USER_AGENT=Mozilla/5.0; TTL=3600s, cooldown=1800s."""
         web = _import_web()
         self.assertEqual(
             web._YAHOO_HOSTS,
             ("query2.finance.yahoo.com", "query1.finance.yahoo.com"),
         )
+        self.assertEqual(web._USER_AGENT, "Mozilla/5.0")
         self.assertEqual(web.YAHOO_CACHE_TTL_SECS, 3600.0)
         self.assertEqual(web.YAHOO_429_COOLDOWN_SECS, 1800.0)
         self.assertEqual(web.YAHOO_SEQ_PACING_SECS, 0.4)
@@ -1459,6 +1460,293 @@ class TestYahooAnti429Resilience(unittest.TestCase):
             svc._load_market_series("TLT", cache_dir, [])
             elapsed = time.monotonic() - t0
             self.assertGreaterEqual(elapsed, 0.045)
+
+    def test_alpaca_sip_primary_loader_parses_bars_and_dividends_without_touching_yahoo(
+        self,
+    ) -> None:
+        """Primary ALPACA_SIP batch loader fetches bars + corporate actions with 0 Yahoo calls & 0 leaks."""
+        web = _import_web()
+        with tempfile.TemporaryDirectory(prefix="vortex_alpaca_sip_") as tmpdir:
+            run_path = pathlib.Path(tmpdir)
+            _populate_isolated_run_dir(run_path, create_drain_lock=False)
+            cache_dir = run_path / "data_cache"
+            before_snap = self._snapshot_dir(cache_dir)
+
+            dates = _make_weekdays_ending(dt.date(2026, 12, 1), 270)
+            specs: list[tuple[str, float, float, float, int]] = [
+                ("VOO", 440.0, +0.0010, 0.0085, 901),
+                ("TLT", 112.0, -0.0009, 0.0075, 902),
+                ("GLDM", 44.0, +0.0008, 0.0080, 903),
+                ("IBIT", 42.0, +0.0006, 0.0200, 904),
+                ("SGOV", 100.30, +0.00018, 0.0002, 905),
+            ]
+            bars_by_sym: dict[str, list[dict[str, Any]]] = {}
+            for sym, px0, drift, vol, seed in specs:
+                bars = _generate_synthetic_bars(
+                    dates, start_price=px0, daily_drift=drift, daily_vol=vol, seed=seed
+                )
+                bars_by_sym[sym] = bars
+
+            bars_page_1 = {
+                "bars": {
+                    sym: [
+                        {
+                            "t": f"{b['date']}T05:00:00Z",
+                            "o": b["open"],
+                            "h": b["high"],
+                            "l": b["low"],
+                            "c": b["close"],
+                            "v": b["volume"],
+                        }
+                        for b in bars_by_sym[sym][:150]
+                    ]
+                    for sym in ("VOO", "TLT", "GLDM", "IBIT", "SGOV")
+                },
+                "next_page_token": "sip-page-2",
+            }
+            bars_page_2 = {
+                "bars": {
+                    sym: [
+                        {
+                            "t": f"{b['date']}T05:00:00Z",
+                            "o": b["open"],
+                            "h": b["high"],
+                            "l": b["low"],
+                            "c": b["close"],
+                            "v": b["volume"],
+                        }
+                        for b in bars_by_sym[sym][150:]
+                    ]
+                    for sym in ("VOO", "TLT", "GLDM", "IBIT", "SGOV")
+                },
+                "next_page_token": None,
+            }
+            ca_page_1 = {
+                "corporate_actions": {
+                    "cash_dividends": [
+                        {
+                            "id": "sgov-div-20261201",
+                            "symbol": "SGOV",
+                            "ex_date": "2026-12-01",
+                            "payable_date": "2026-12-04",
+                            "process_date": "2026-12-04",
+                            "rate": 0.323116,
+                        }
+                    ],
+                    "forward_splits": [],
+                    "reverse_splits": [],
+                },
+                "next_page_token": None,
+            }
+
+            server = web.create_server(run_dir=run_path, port=0, no_network=False)
+            server.service._yahoo_seq_pacing_secs = 0.0
+            bound_port = int(server.server_address[1])
+
+            calls_lock = threading.Lock()
+            alpaca_urls: list[str] = []
+            yahoo_urls: list[str] = []
+
+            def fake_http_get_json(
+                url: str,
+                headers: dict[str, str],
+                timeout: float = 8.0,
+            ) -> Any:
+                parsed = urllib.parse.urlsplit(url)
+                host = (parsed.hostname or "").lower()
+                if host in web._YAHOO_HOSTS:
+                    with calls_lock:
+                        yahoo_urls.append(url)
+                    raise AssertionError(f"Yahoo must NOT be called when ALPACA_SIP succeeds: {url}")
+                if host == "data.alpaca.markets":
+                    self.assertEqual(
+                        headers.get("APCA-API-KEY-ID"),
+                        SECRET_CANARIES["APCA_API_KEY_ID"],
+                    )
+                    self.assertEqual(
+                        headers.get("APCA-API-SECRET-KEY"),
+                        SECRET_CANARIES["APCA_API_SECRET_KEY"],
+                    )
+                    with calls_lock:
+                        alpaca_urls.append(url)
+                    if parsed.path == "/v2/stocks/bars":
+                        qs = urllib.parse.parse_qs(parsed.query)
+                        self.assertEqual(qs.get("feed"), ["sip"])
+                        self.assertEqual(qs.get("adjustment"), ["raw"])
+                        self.assertEqual(qs.get("timeframe"), ["1Day"])
+                        if qs.get("page_token") == ["sip-page-2"]:
+                            return bars_page_2
+                        return bars_page_1
+                    if parsed.path == "/v1/corporate-actions":
+                        return ca_page_1
+                raise OSError(f"unexpected host {host} in offline test")
+
+            server.service._http_get_json = fake_http_get_json  # type: ignore[method-assign]
+            thread = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                daemon=True,
+            )
+            thread.start()
+            try:
+                st, raw = self._http_get(bound_port, "/api/state")
+                self.assertEqual(st, 200)
+                body_state = raw.decode("utf-8")
+                for sec in SECRET_CANARIES.values():
+                    self.assertNotIn(sec, body_state)
+                state = json.loads(body_state)
+                mkt = state["market_data"]
+                self.assertEqual(mkt["source"], "ALPACA_SIP")
+                self.assertEqual(mkt["last_bar_date"], "2026-12-01")
+                self.assertEqual(mkt["yahoo_cooldown_hosts"], [])
+                self.assertEqual(len(yahoo_urls), 0)
+                self.assertEqual(len(alpaca_urls), 3)
+
+                st_ser, raw_ser = self._http_get(bound_port, "/api/series?symbol=SGOV&limit=63")
+                self.assertEqual(st_ser, 200)
+                body_ser = raw_ser.decode("utf-8")
+                for sec in SECRET_CANARIES.values():
+                    self.assertNotIn(sec, body_ser)
+                ser = json.loads(body_ser)
+                self.assertEqual(ser["source"], "ALPACA_SIP")
+                self.assertEqual(ser["last_date"], "2026-12-01")
+                self.assertAlmostEqual(
+                    float(ser["dividends"].get("2026-12-01", 0.0)),
+                    0.323116,
+                    delta=1e-9,
+                )
+
+                st_aud, raw_aud = self._http_get(bound_port, "/api/audit")
+                self.assertEqual(st_aud, 200)
+                body_aud = raw_aud.decode("utf-8")
+                for sec in SECRET_CANARIES.values():
+                    self.assertNotIn(sec, body_aud)
+                audit_lines = body_aud.splitlines()
+                sec4_idx = audit_lines.index("4/6 MATRIZ 5 PILARES A1_4P_TSMOM_RP")
+                self.assertEqual(
+                    audit_lines[sec4_idx + 2],
+                    "Data Source    : ALPACA_SIP | LastBar=2026-12-01 | Cooldown429=NONE",
+                )
+
+                # Warm 1h RAM cache: /api/state + /api/series + /api/audit make 0 extra HTTP requests
+                self.assertEqual(len(alpaca_urls), 3)
+                self.assertEqual(len(yahoo_urls), 0)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+            self.assertEqual(self._snapshot_dir(cache_dir), before_snap)
+
+    def test_alpaca_sip_failure_falls_back_to_yahoo_mozilla_then_disk_cache(self) -> None:
+        """Full cascade: ALPACA_SIP (fail) -> YAHOO_Q2 (Mozilla/5.0) -> DISK_CACHE (0 disk writes)."""
+        web = _import_web()
+        with tempfile.TemporaryDirectory(prefix="vortex_sip_cascade_") as tmpdir:
+            run_path = pathlib.Path(tmpdir)
+            info = _populate_isolated_run_dir(run_path, create_drain_lock=False)
+            cache_dir = run_path / "data_cache"
+            before_snap = self._snapshot_dir(cache_dir)
+
+            server = web.create_server(run_dir=run_path, port=0, no_network=False)
+            server.service._yahoo_seq_pacing_secs = 0.0
+            bound_port = int(server.server_address[1])
+
+            payloads_by_sym = {
+                sym: _bars_to_yahoo_v8_json(sym, bars)
+                for sym, bars in info["bars_by_ticker"].items()
+            }
+            calls_lock = threading.Lock()
+            yahoo_user_agents: list[str] = []
+            fail_all_yahoo = False
+
+            def fake_http_get_json(
+                url: str,
+                headers: dict[str, str],
+                timeout: float = 8.0,
+            ) -> Any:
+                parsed = urllib.parse.urlsplit(url)
+                host = (parsed.hostname or "").lower()
+                if host == "data.alpaca.markets":
+                    raise urllib.error.HTTPError(
+                        url,
+                        403,
+                        f"Forbidden {SECRET_CANARIES['APCA_API_KEY_ID']}",
+                        http.client.HTTPMessage(),
+                        None,
+                    )
+                if host in web._YAHOO_HOSTS:
+                    with calls_lock:
+                        yahoo_user_agents.append(headers.get("User-Agent", ""))
+                    if fail_all_yahoo:
+                        raise self._make_429_error(url)
+                    if host == "query2.finance.yahoo.com":
+                        sym = urllib.parse.unquote(parsed.path.rsplit("/", 1)[-1]).upper()
+                        return payloads_by_sym[sym]
+                    raise self._make_429_error(url)
+                raise OSError("broker disabled in offline test")
+
+            server.service._http_get_json = fake_http_get_json  # type: ignore[method-assign]
+            thread = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                daemon=True,
+            )
+            thread.start()
+            try:
+                # Stage 1: ALPACA_SIP fails -> YAHOO_Q2 succeeds using User-Agent == "Mozilla/5.0"
+                st1, raw1 = self._http_get(bound_port, "/api/state")
+                self.assertEqual(st1, 200)
+                body1 = raw1.decode("utf-8")
+                for sec in SECRET_CANARIES.values():
+                    self.assertNotIn(sec, body1)
+                st1_json = json.loads(body1)
+                self.assertEqual(st1_json["market_data"]["source"], "YAHOO_Q2")
+                self.assertEqual(st1_json["market_data"]["last_bar_date"], "2026-11-30")
+                self.assertEqual(len(yahoo_user_agents), 5)
+                self.assertTrue(all(ua == "Mozilla/5.0" for ua in yahoo_user_agents))
+
+                st_aud1, raw_aud1 = self._http_get(bound_port, "/api/audit")
+                self.assertEqual(st_aud1, 200)
+                aud1 = raw_aud1.decode("utf-8")
+                for sec in SECRET_CANARIES.values():
+                    self.assertNotIn(sec, aud1)
+                self.assertIn(
+                    "Data Source    : YAHOO_Q2 | LastBar=2026-11-30 | Cooldown429=NONE",
+                    aud1,
+                )
+
+                # Stage 2: Clear RAM cache + fail ALPACA_SIP + fail YAHOO_Q2 & Q1 (429) -> DISK_CACHE
+                fail_all_yahoo = True
+                with server.service._lock:
+                    server.service._yahoo_cache.clear()
+                st2, raw2 = self._http_get(bound_port, "/api/state")
+                self.assertEqual(st2, 200)
+                body2 = raw2.decode("utf-8")
+                for sec in SECRET_CANARIES.values():
+                    self.assertNotIn(sec, body2)
+                st2_json = json.loads(body2)
+                self.assertEqual(st2_json["market_data"]["source"], "DISK_CACHE")
+                self.assertEqual(
+                    st2_json["market_data"]["yahoo_cooldown_hosts"],
+                    ["query2.finance.yahoo.com", "query1.finance.yahoo.com"],
+                )
+
+                st_aud2, raw_aud2 = self._http_get(bound_port, "/api/audit")
+                self.assertEqual(st_aud2, 200)
+                aud2 = raw_aud2.decode("utf-8")
+                for sec in SECRET_CANARIES.values():
+                    self.assertNotIn(sec, aud2)
+                self.assertIn(
+                    "Data Source    : DISK_CACHE | LastBar=2026-11-30 | "
+                    "Cooldown429=query2.finance.yahoo.com,query1.finance.yahoo.com",
+                    aud2,
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+            self.assertEqual(self._snapshot_dir(cache_dir), before_snap)
 
 
 # ---------------------------------------------------------------------------
