@@ -283,3 +283,24 @@ cargo clippy --all-targets -- -D warnings
 cargo test -- --test-threads=1
 ./target/release/vortex-macro-m2b --verify-golden
 ```
+
+---
+
+## 8. Adenda Fase 2.2 — Blindaje Anti-429 en Observatorio Web
+
+Para impedir errores `HTTP 429 Too Many Requests` en Yahoo Finance sin perder la lectura solo-memoria (`0` escrituras en `data_cache/`), `web/vortex_macro_web.py` incorpora en Fase 2.2 las siguientes garantías operativas:
+
+- **Prioridad de hosts y cachés anti-ráfaga**:
+  - `_YAHOO_HOSTS = ("query2.finance.yahoo.com", "query1.finance.yahoo.com")` (prioriza `query2` antes que `query1`).
+  - `YAHOO_CACHE_TTL_SECS = 3600.0` (1 hora de caché en RAM por símbolo).
+  - `YAHOO_429_COOLDOWN_SECS = 1800.0` (30 minutos de enfriamiento por host tras cualquier respuesta `HTTP 429`).
+  - `YAHOO_SEQ_PACING_SECS = 0.4` (pausa mínima de cortesía entre peticiones de red secuenciales a Yahoo; configurable por instancia en pruebas unitarias).
+- **Serialización estricta y fallback limpio (`ReadOnlyObservatoryService` / `ObservatoryService`)**:
+  - Toda descarga saliente a Yahoo adquiere `self._yahoo_net_lock` (eliminando ráfagas simultáneas de 5 hilos al expirar la caché) y re-verifica `self._yahoo_cache` antes de abrir el socket.
+  - Los hosts en cooldown activo (`cooldown_until > time.monotonic()`) se omiten sin abrir socket; ante un `HTTPError(429)`, el host entra inmediatamente en enfriamiento de 30 minutos y se intenta el siguiente host sin reintentos sobre el host castigado.
+  - Si todos los hosts fallan o están en cooldown y existe `data_cache/{TICKER}.json`, el servicio hace fallback a `DISK_CACHE` y lo retiene en RAM con TTL efectivo (`min(YAHOO_CACHE_TTL_SECS, remaining_cooldown)`) manteniendo **cero escrituras en disco**.
+- **Visibilidad forense en API, auditoría y dashboard**:
+  - `GET /api/state` expone `market_data` (`source`, `last_bar_date`, `yahoo_cooldown_hosts`, `sources_by_symbol`, `last_date_by_symbol`) además de `data_source` por pilar.
+  - `GET /api/audit` añade en la cabecera de la sección `4/6 MATRIZ 5 PILARES A1_4P_TSMOM_RP`: `Data Source    : <source> | LastBar=<YYYY-MM-DD> | Cooldown429=<NONE|hosts>`.
+  - El dashboard `/` muestra el estado compacto de fuente, última barra y cooldowns en la cabecera de la matriz de 5 pilares.
+- **Cobertura adversarial (`tests/test_web_observatory.py`)**: `TestYahooAnti429Resilience` añade 3 pruebas deterministas sin red real (`test_yahoo_hosts_prioritize_query2_and_ttl_is_one_hour`, `test_yahoo_429_sets_host_cooldown_and_falls_back_cleanly` y `test_concurrent_yahoo_requests_are_serialized_without_burst`).

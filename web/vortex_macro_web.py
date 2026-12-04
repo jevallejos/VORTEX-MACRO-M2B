@@ -87,8 +87,8 @@ FNV1A64_MASK: int = 0xFFFFFFFFFFFFFFFF
 
 _NY_FIXED_TZ = timezone(timedelta(hours=-5))
 _YAHOO_HOSTS: tuple[str, ...] = (
-    "query1.finance.yahoo.com",
     "query2.finance.yahoo.com",
+    "query1.finance.yahoo.com",
 )
 _USER_AGENT: str = (
     "Mozilla/5.0 (X11; Linux x86_64) "
@@ -119,7 +119,9 @@ _DEC_SCALE = Decimal(SCALE_1E8)
 _DEC_ONE = Decimal("1")
 
 ALPACA_CACHE_TTL_SECS: float = 30.0
-YAHOO_CACHE_TTL_SECS: float = 300.0
+YAHOO_CACHE_TTL_SECS: float = 3600.0
+YAHOO_429_COOLDOWN_SECS: float = 1800.0
+YAHOO_SEQ_PACING_SECS: float = 0.4
 DISK_CACHE_SOFT_MAX_AGE_SECS: float = 6.0 * 3600.0
 
 
@@ -1067,6 +1069,15 @@ def _safe_int(val: Any, default: int = 0) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _yahoo_host_source_label(host: str) -> str:
+    h = host.strip().lower()
+    if h == "query2.finance.yahoo.com":
+        return "YAHOO_Q2"
+    if h == "query1.finance.yahoo.com":
+        return "YAHOO_Q1"
+    return "YAHOO"
+
+
 class ObservatoryService:
     """Read-only institutional state aggregator for VORTEX-MACRO-M2B."""
 
@@ -1077,6 +1088,7 @@ class ObservatoryService:
         universe_override: str | None = None,
         no_network: bool = False,
         port: int = 8791,
+        yahoo_seq_pacing_secs: float | None = None,
     ) -> None:
         self.run_dir: Path = Path(run_dir).resolve()
         self.universe_override: str | None = (
@@ -1086,8 +1098,24 @@ class ObservatoryService:
         self.port: int = int(port)
 
         self._lock = threading.Lock()
+        self._yahoo_net_lock = threading.Lock()
         self._alpaca_cache: tuple[float, dict[str, Any]] | None = None
+        # Maps symbol -> (expires_at_mono, parsed_series_with_source_and_last_date)
         self._yahoo_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._yahoo_host_cooldown_until: dict[str, float] = {}
+        self._yahoo_last_req_mono: float = 0.0
+        self._yahoo_seq_pacing_secs: float | None = (
+            float(yahoo_seq_pacing_secs) if yahoo_seq_pacing_secs is not None else None
+        )
+
+    def _active_yahoo_cooldown_hosts(self) -> list[str]:
+        now_mono = time.monotonic()
+        with self._lock:
+            return [
+                host
+                for host in _YAHOO_HOSTS
+                if self._yahoo_host_cooldown_until.get(host, 0.0) > now_mono
+            ]
 
     def _load_env_and_secrets(self) -> tuple[dict[str, str], list[str]]:
         file_env = parse_dotenv_file(self.run_dir / ".env")
@@ -1297,7 +1325,7 @@ class ObservatoryService:
 
         with self._lock:
             cached = self._yahoo_cache.get(sym)
-            if cached is not None and (now_mono - cached[0]) < YAHOO_CACHE_TTL_SECS:
+            if cached is not None and now_mono < cached[0]:
                 return cached[1], None
 
         cache_file = cache_dir / f"{sym}.json"
@@ -1312,6 +1340,10 @@ class ObservatoryService:
             try:
                 raw_disk = json.loads(cache_file.read_text(encoding="utf-8"))
                 disk_series = parse_unadjusted_series(raw_disk, sym)
+                disk_series["source"] = "DISK_CACHE"
+                disk_series["last_date"] = (
+                    disk_series["bars"][-1]["date"] if disk_series.get("bars") else None
+                )
                 age_secs = time.time() - cache_file.stat().st_mtime
                 disk_is_fresh = age_secs < DISK_CACHE_SOFT_MAX_AGE_SECS
             except Exception:
@@ -1319,33 +1351,87 @@ class ObservatoryService:
 
         if disk_series is not None and (self.no_network or disk_is_fresh):
             with self._lock:
-                self._yahoo_cache[sym] = (now_mono, disk_series)
+                self._yahoo_cache[sym] = (time.monotonic() + YAHOO_CACHE_TTL_SECS, disk_series)
             return disk_series, None
 
         if not self.no_network:
-            period2 = int(time.time())
-            encoded = urllib.parse.quote(sym, safe="-")
-            headers = {"User-Agent": _USER_AGENT, "Accept": "application/json"}
-            last_err: str | None = None
-            for host in _YAHOO_HOSTS:
-                url = (
-                    f"https://{host}/v8/finance/chart/{encoded}"
-                    f"?period1=0&period2={period2}&interval=1d&events=div,split"
-                )
-                try:
-                    raw_net = self._http_get_json(url, headers, timeout=4.0)
-                    parsed = parse_unadjusted_series(raw_net, sym)
-                    with self._lock:
-                        self._yahoo_cache[sym] = (now_mono, parsed)
-                    return parsed, None
-                except Exception as exc:
-                    last_err = redact_secrets(str(exc), secrets)
-
-            if disk_series is not None:
+            with self._yahoo_net_lock:
+                # Re-check RAM cache in case another thread populated this symbol while waiting
+                recheck_mono = time.monotonic()
                 with self._lock:
-                    self._yahoo_cache[sym] = (now_mono, disk_series)
-                return disk_series, None
-            return None, last_err
+                    cached = self._yahoo_cache.get(sym)
+                    if cached is not None and recheck_mono < cached[0]:
+                        return cached[1], None
+
+                period2 = int(time.time())
+                encoded = urllib.parse.quote(sym, safe="-")
+                headers = {"User-Agent": _USER_AGENT, "Accept": "application/json"}
+                last_err: str | None = None
+                pacing = (
+                    self._yahoo_seq_pacing_secs
+                    if self._yahoo_seq_pacing_secs is not None
+                    else YAHOO_SEQ_PACING_SECS
+                )
+
+                for host in _YAHOO_HOSTS:
+                    with self._lock:
+                        cooldown_until = self._yahoo_host_cooldown_until.get(host, 0.0)
+                    if cooldown_until > time.monotonic():
+                        last_err = f"Yahoo host {host} in 429 cooldown"
+                        continue
+
+                    if pacing > 0.0 and self._yahoo_last_req_mono > 0.0:
+                        wait_secs = pacing - (time.monotonic() - self._yahoo_last_req_mono)
+                        if wait_secs > 0.0:
+                            time.sleep(wait_secs)
+                    self._yahoo_last_req_mono = time.monotonic()
+
+                    url = (
+                        f"https://{host}/v8/finance/chart/{encoded}"
+                        f"?period1=0&period2={period2}&interval=1d&events=div,split"
+                    )
+                    try:
+                        raw_net = self._http_get_json(url, headers, timeout=4.0)
+                        parsed = parse_unadjusted_series(raw_net, sym)
+                        parsed["source"] = _yahoo_host_source_label(host)
+                        parsed["last_date"] = (
+                            parsed["bars"][-1]["date"] if parsed.get("bars") else None
+                        )
+                        with self._lock:
+                            self._yahoo_cache[sym] = (
+                                time.monotonic() + YAHOO_CACHE_TTL_SECS,
+                                parsed,
+                            )
+                        return parsed, None
+                    except urllib.error.HTTPError as exc:
+                        try:
+                            exc.close()
+                        except Exception:
+                            pass
+                        if exc.code == 429:
+                            with self._lock:
+                                self._yahoo_host_cooldown_until[host] = (
+                                    time.monotonic() + YAHOO_429_COOLDOWN_SECS
+                                )
+                        last_err = redact_secrets(f"HTTP {exc.code} ({host})", secrets)
+                    except Exception as exc:
+                        last_err = redact_secrets(str(exc), secrets)
+
+                if disk_series is not None:
+                    done_mono = time.monotonic()
+                    with self._lock:
+                        remaining = [
+                            self._yahoo_host_cooldown_until.get(h, 0.0) - done_mono
+                            for h in _YAHOO_HOSTS
+                            if self._yahoo_host_cooldown_until.get(h, 0.0) > done_mono
+                        ]
+                        if len(remaining) == len(_YAHOO_HOSTS):
+                            eff_ttl = max(0.0, min(YAHOO_CACHE_TTL_SECS, min(remaining)))
+                        else:
+                            eff_ttl = YAHOO_CACHE_TTL_SECS
+                        self._yahoo_cache[sym] = (done_mono + eff_ttl, disk_series)
+                    return disk_series, None
+                return None, last_err
 
         return disk_series, (
             None if disk_series is not None else f"No cached market data for {sym}"
@@ -1724,6 +1810,8 @@ class ObservatoryService:
         ptr_full_map: dict[str, list[float]] = {}
         yz_full_map: dict[str, list[float | None]] = {}
         latest_prices: dict[str, float] = {}
+        pillar_sources_by_sym: dict[str, str] = {}
+        pillar_last_dates: dict[str, str | None] = {}
 
         with ThreadPoolExecutor(max_workers=len(all_tickers) + 1) as pool:
             alpaca_fut = pool.submit(self._fetch_alpaca_snapshot, env_cfg, secrets)
@@ -1745,6 +1833,11 @@ class ObservatoryService:
                     s["bars"], s["dividends"], s["splits"], DEFAULT_WHT, YZ_WINDOW, YZ_FLOOR
                 )
                 latest_prices[sym] = float(s["bars"][-1]["close"])
+                pillar_sources_by_sym[sym] = str(s.get("source") or "DISK_CACHE")
+                pillar_last_dates[sym] = str(s.get("last_date") or s["bars"][-1]["date"])
+            else:
+                pillar_sources_by_sym[sym] = "ERROR"
+                pillar_last_dates[sym] = None
 
         # Alpaca positions & account block
         alpaca_pos_map: dict[str, dict[str, Any]] = {}
@@ -1801,6 +1894,7 @@ class ObservatoryService:
         )
 
         # Compute live causal TSMOM-RP signals across common intersection of dates
+        common_dates: list[str] = []
         sig_out: dict[str, Any] | None = None
         if all(sym in series_map for sym in all_tickers):
             date_sets = [{b["date"] for b in series_map[sym]["bars"]} for sym in all_tickers]
@@ -1924,6 +2018,7 @@ class ObservatoryService:
                 {
                     "symbol": sym,
                     "role": role,
+                    "data_source": pillar_sources_by_sym.get(sym, "ERROR"),
                     "last_date": last_date,
                     "last_price": last_price,
                     "prev_close": prev_close,
@@ -1991,6 +2086,31 @@ class ObservatoryService:
             persisted, ledger_summary, account_block, series_map, today_ny_iso
         )
 
+        unique_sources = set(pillar_sources_by_sym.values())
+        if len(unique_sources) == 1:
+            agg_source = next(iter(unique_sources))
+        elif unique_sources:
+            agg_source = "MIXED"
+        else:
+            agg_source = "ERROR"
+        valid_last_dates = [
+            d for d in pillar_last_dates.values() if isinstance(d, str) and d
+        ]
+        if all(sym in series_map for sym in all_tickers) and common_dates:
+            last_bar_date: str | None = common_dates[-1]
+        elif valid_last_dates:
+            last_bar_date = max(valid_last_dates)
+        else:
+            last_bar_date = None
+        cooldown_hosts = self._active_yahoo_cooldown_hosts()
+        market_data_block = {
+            "source": agg_source,
+            "last_bar_date": last_bar_date,
+            "yahoo_cooldown_hosts": cooldown_hosts,
+            "sources_by_symbol": pillar_sources_by_sym,
+            "last_date_by_symbol": pillar_last_dates,
+        }
+
         payload = {
             "meta": {
                 "universe": universe,
@@ -2008,6 +2128,7 @@ class ObservatoryService:
                     "ready_for_live": elapsed_days >= REQUIRED_BURN_IN_DAYS,
                 },
             },
+            "market_data": market_data_block,
             "clock": clock_block,
             "account": account_block,
             "ledger": ledger_summary,
@@ -2055,6 +2176,7 @@ class ObservatoryService:
                     "limit": clamped_limit,
                     "total_bars": 0,
                     "data_granularity": "1d",
+                    "source": "ERROR",
                     "last_date": None,
                     "bars": [],
                     "dividends": {},
@@ -2142,6 +2264,7 @@ class ObservatoryService:
             "limit": clamped_limit,
             "total_bars": total_bars,
             "data_granularity": "1d",
+            "source": str(series.get("source") or "DISK_CACHE"),
             "last_date": bars[-1]["date"],
             "bars": out_bars,
             "dividends": sliced_divs,
@@ -2154,6 +2277,7 @@ class ObservatoryService:
         _env_cfg, secrets = self._load_env_and_secrets()
         st = self.build_state()
         meta = st["meta"]
+        mkt = st["market_data"]
         burn = meta["burn_in"]
         clk = st["clock"]
         acct = st["account"]
@@ -2161,6 +2285,8 @@ class ObservatoryService:
         pillars = st["pillars"]
         alpaca_orders = st["orders"]["alpaca_orders"]
         journal_entries = st["orders"]["journal_entries"]
+        cooldown_hosts = mkt.get("yahoo_cooldown_hosts") or []
+        cooldown_str = ",".join(cooldown_hosts) if cooldown_hosts else "NONE"
 
         def _fmt_usd(v: float | None) -> str:
             return f"${v:,.2f}" if v is not None else "N/A"
@@ -2217,6 +2343,7 @@ class ObservatoryService:
             "",
             "4/6 MATRIZ 5 PILARES A1_4P_TSMOM_RP",
             "------------------------------------------------------------------------",
+            f"Data Source    : {mkt['source']} | LastBar={mkt['last_bar_date'] or 'N/A'} | Cooldown429={cooldown_str}",
             "SYM   ROLE  PRICE      ALPC_QTY   LDGR_QTY   CUR%   TGT%   YZ63%  TSMOM_Z  SIG_S   FLIP%    GAP%    ALERT",
         ]
 
@@ -2283,6 +2410,9 @@ class ObservatoryService:
         lines.append("========================================================================")
         raw_report = "\n".join(lines) + "\n"
         return redact_secrets(raw_report, secrets)
+
+
+ReadOnlyObservatoryService = ObservatoryService
 
 
 # ---------------------------------------------------------------------------
@@ -2651,7 +2781,10 @@ pre.audit-box {
   </section>
 
   <section class="card" style="margin-bottom: 14px;">
-    <h2 class="section-title">Matriz 5 Pilares &mdash; A1_4P_TSMOM_RP (Causal Daily)</h2>
+    <div class="chart-header">
+      <h2 class="section-title" style="margin-bottom: 0;">Matriz 5 Pilares &mdash; A1_4P_TSMOM_RP (Causal Daily)</h2>
+      <span class="badge info" id="pillarsDataMeta">Data Source: -- | LastBar=-- | Cooldown429=NONE</span>
+    </div>
     <div class="table-wrap">
       <table>
         <thead>
@@ -2851,6 +2984,16 @@ pre.audit-box {
     }
 
     $("genTime").textContent = "UTC: " + m.generated_at_utc;
+
+    const mkt = d.market_data || {};
+    const mktSrc = mkt.source || "N/A";
+    const mktBar = mkt.last_bar_date || "N/A";
+    const cdList = Array.isArray(mkt.yahoo_cooldown_hosts) ? mkt.yahoo_cooldown_hosts : [];
+    const cdTxt = cdList.length ? cdList.join(",") : "NONE";
+    const mktCls = mktSrc === "ERROR"
+      ? "crit"
+      : (cdList.length || mktSrc === "MIXED" ? "warn" : (mktSrc === "DISK_CACHE" ? "info" : "ok"));
+    setBadge("pillarsDataMeta", "Data Source: " + mktSrc + " | LastBar=" + mktBar + " | Cooldown429=" + cdTxt, mktCls);
   }
 
   function updateClockDisplay(clk) {
@@ -3619,7 +3762,7 @@ def run_self_test(
         ]["risky"][0]
 
         def _req(verb: str, path: str) -> tuple[int, str]:
-            conn = http.client.HTTPConnection("127.0.0.1", actual_port, timeout=25)
+            conn = http.client.HTTPConnection("127.0.0.1", actual_port, timeout=60)
             try:
                 conn.request(verb, path)
                 resp = conn.getresponse()
@@ -3643,7 +3786,7 @@ def run_self_test(
         st_state, body_state = _req("GET", "/api/state")
         assert st_state == 200, f"GET /api/state expected 200, got {st_state}"
         state_json = json.loads(body_state)
-        for key in ("meta", "clock", "account", "ledger", "pillars", "orders", "equity_curve"):
+        for key in ("meta", "market_data", "clock", "account", "ledger", "pillars", "orders", "equity_curve"):
             assert key in state_json, f"/api/state missing key '{key}'"
 
         st_series, body_series = _req("GET", f"/api/series?symbol={test_sym}&limit=120")
@@ -3663,6 +3806,7 @@ def run_self_test(
             "6/6 ULTIMAS ORDENES (ALPACA + JOURNAL)",
         ):
             assert sec_hdr in body_audit, f"/api/audit missing header '{sec_hdr}'"
+        assert "Data Source    :" in body_audit, "/api/audit missing Data Source header"
 
         # 2. Verify read-only 405 enforcement
         st_post, body_post = _req("POST", "/api/state")

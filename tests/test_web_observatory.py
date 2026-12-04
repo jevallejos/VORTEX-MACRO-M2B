@@ -44,6 +44,7 @@ import http.client
 import inspect
 import json
 import math
+import os
 import pathlib
 import random
 import re
@@ -52,7 +53,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.error
+import urllib.parse
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -1107,6 +1111,354 @@ class TestWebObservatoryLiveEndpointsAndSecretCanaries(unittest.TestCase):
                 now_utc=dt.datetime(2026, 12, 1, 21, 5, tzinfo=dt.timezone.utc),
             )
             self.assertEqual(fb_post["next_first_trading_day"], "2027-01-04")
+
+
+# ---------------------------------------------------------------------------
+# 2b. TestYahooAnti429Resilience
+# ---------------------------------------------------------------------------
+
+class TestYahooAnti429Resilience(unittest.TestCase):
+    """Deterministic offline tests for Yahoo query2 priority, 429 cooldown, and serialization."""
+
+    def _http_get(self, port: int, path: str) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+    def _snapshot_dir(self, directory: pathlib.Path) -> dict[str, tuple[int, int, str]]:
+        snap: dict[str, tuple[int, int, str]] = {}
+        for p in sorted(directory.iterdir()):
+            if p.is_file():
+                st = p.stat()
+                snap[p.name] = (
+                    st.st_mtime_ns,
+                    st.st_size,
+                    hashlib.sha256(p.read_bytes()).hexdigest(),
+                )
+        return snap
+
+    def _make_429_error(self, url: str) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError(
+            url,
+            429,
+            "Too Many Requests",
+            http.client.HTTPMessage(),
+            None,
+        )
+
+    def test_yahoo_hosts_prioritize_query2_and_ttl_is_one_hour(self) -> None:
+        """_YAHOO_HOSTS must put query2 first; TTL=3600s, cooldown=1800s, pacing=0.4s."""
+        web = _import_web()
+        self.assertEqual(
+            web._YAHOO_HOSTS,
+            ("query2.finance.yahoo.com", "query1.finance.yahoo.com"),
+        )
+        self.assertEqual(web.YAHOO_CACHE_TTL_SECS, 3600.0)
+        self.assertEqual(web.YAHOO_429_COOLDOWN_SECS, 1800.0)
+        self.assertEqual(web.YAHOO_SEQ_PACING_SECS, 0.4)
+
+    def test_yahoo_429_sets_host_cooldown_and_falls_back_cleanly(self) -> None:
+        """HTTP 429 puts the penalized host in cooldown, falls back cleanly, and never writes disk."""
+        web = _import_web()
+
+        # Scenario A: query2 returns HTTP 429, query1 succeeds -> YAHOO_Q1 + query2 cooldown
+        with tempfile.TemporaryDirectory(prefix="vortex_429_q1_") as tmpdir:
+            run_path = pathlib.Path(tmpdir)
+            info = _populate_isolated_run_dir(run_path, create_drain_lock=False)
+            cache_dir = run_path / "data_cache"
+            stale_epoch = time.time() - (web.DISK_CACHE_SOFT_MAX_AGE_SECS + 3600.0)
+            for p in cache_dir.iterdir():
+                if p.is_file():
+                    os.utime(p, (stale_epoch, stale_epoch))
+            before_snap = self._snapshot_dir(cache_dir)
+
+            server = web.create_server(run_dir=run_path, port=0, no_network=False)
+            server.service._yahoo_seq_pacing_secs = 0.0
+            bound_port = int(server.server_address[1])
+
+            calls_lock = threading.Lock()
+            host_calls: dict[str, list[str]] = {
+                "query2.finance.yahoo.com": [],
+                "query1.finance.yahoo.com": [],
+            }
+            payloads_by_sym = {
+                sym: _bars_to_yahoo_v8_json(sym, bars)
+                for sym, bars in info["bars_by_ticker"].items()
+            }
+
+            def fake_http_get_json_a(
+                url: str,
+                headers: dict[str, str],
+                timeout: float = 8.0,
+            ) -> Any:
+                parsed = urllib.parse.urlsplit(url)
+                host = (parsed.hostname or "").lower()
+                if host not in web._YAHOO_HOSTS:
+                    raise OSError("Alpaca disabled in offline unit test")
+                sym = urllib.parse.unquote(parsed.path.rsplit("/", 1)[-1]).upper()
+                with calls_lock:
+                    host_calls[host].append(sym)
+                if host == "query2.finance.yahoo.com":
+                    raise self._make_429_error(url)
+                return payloads_by_sym[sym]
+
+            server.service._http_get_json = fake_http_get_json_a  # type: ignore[method-assign]
+            thread = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                daemon=True,
+            )
+            thread.start()
+            try:
+                st, raw = self._http_get(bound_port, "/api/state")
+                self.assertEqual(st, 200)
+                state = json.loads(raw.decode("utf-8"))
+                mkt = state["market_data"]
+                self.assertEqual(mkt["source"], "YAHOO_Q1")
+                self.assertEqual(mkt["last_bar_date"], "2026-11-30")
+                self.assertEqual(mkt["yahoo_cooldown_hosts"], ["query2.finance.yahoo.com"])
+                self.assertEqual(len(host_calls["query2.finance.yahoo.com"]), 1)
+                self.assertEqual(len(host_calls["query1.finance.yahoo.com"]), 5)
+
+                st_aud, raw_aud = self._http_get(bound_port, "/api/audit")
+                self.assertEqual(st_aud, 200)
+                audit_lines = raw_aud.decode("utf-8").splitlines()
+                sec4_idx = audit_lines.index("4/6 MATRIZ 5 PILARES A1_4P_TSMOM_RP")
+                self.assertEqual(
+                    audit_lines[sec4_idx + 2],
+                    "Data Source    : YAHOO_Q1 | LastBar=2026-11-30 | Cooldown429=query2.finance.yahoo.com",
+                )
+
+                # Warm RAM cache hit: zero extra Yahoo requests
+                st2, _ = self._http_get(bound_port, "/api/state")
+                self.assertEqual(st2, 200)
+                self.assertEqual(len(host_calls["query2.finance.yahoo.com"]), 1)
+                self.assertEqual(len(host_calls["query1.finance.yahoo.com"]), 5)
+
+                # Even after clearing RAM cache, query2 remains in cooldown and is NOT called again
+                with server.service._lock:
+                    server.service._yahoo_cache.clear()
+                st3, raw3 = self._http_get(bound_port, "/api/state")
+                self.assertEqual(st3, 200)
+                state3 = json.loads(raw3.decode("utf-8"))
+                self.assertEqual(state3["market_data"]["source"], "YAHOO_Q1")
+                self.assertEqual(len(host_calls["query2.finance.yahoo.com"]), 1)
+                self.assertEqual(len(host_calls["query1.finance.yahoo.com"]), 10)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+            self.assertEqual(self._snapshot_dir(cache_dir), before_snap)
+
+        # Scenario B: both query2 and query1 return HTTP 429 -> clean DISK_CACHE fallback
+        with tempfile.TemporaryDirectory(prefix="vortex_429_disk_") as tmpdir:
+            run_path = pathlib.Path(tmpdir)
+            _populate_isolated_run_dir(run_path, create_drain_lock=False)
+            cache_dir = run_path / "data_cache"
+            stale_epoch = time.time() - (web.DISK_CACHE_SOFT_MAX_AGE_SECS + 3600.0)
+            for p in cache_dir.iterdir():
+                if p.is_file():
+                    os.utime(p, (stale_epoch, stale_epoch))
+            before_snap = self._snapshot_dir(cache_dir)
+
+            server = web.create_server(run_dir=run_path, port=0, no_network=False)
+            server.service._yahoo_seq_pacing_secs = 0.0
+            bound_port = int(server.server_address[1])
+
+            calls_lock = threading.Lock()
+            host_calls = {
+                "query2.finance.yahoo.com": [],
+                "query1.finance.yahoo.com": [],
+            }
+
+            def fake_http_get_json_b(
+                url: str,
+                headers: dict[str, str],
+                timeout: float = 8.0,
+            ) -> Any:
+                parsed = urllib.parse.urlsplit(url)
+                host = (parsed.hostname or "").lower()
+                if host not in web._YAHOO_HOSTS:
+                    raise OSError("Alpaca disabled in offline unit test")
+                sym = urllib.parse.unquote(parsed.path.rsplit("/", 1)[-1]).upper()
+                with calls_lock:
+                    host_calls[host].append(sym)
+                raise self._make_429_error(url)
+
+            server.service._http_get_json = fake_http_get_json_b  # type: ignore[method-assign]
+            thread = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                daemon=True,
+            )
+            thread.start()
+            try:
+                st, raw = self._http_get(bound_port, "/api/state")
+                self.assertEqual(st, 200)
+                state = json.loads(raw.decode("utf-8"))
+                mkt = state["market_data"]
+                self.assertEqual(mkt["source"], "DISK_CACHE")
+                self.assertEqual(mkt["last_bar_date"], "2026-11-30")
+                self.assertEqual(
+                    mkt["yahoo_cooldown_hosts"],
+                    ["query2.finance.yahoo.com", "query1.finance.yahoo.com"],
+                )
+                for p in state["pillars"]:
+                    self.assertIsNotNone(p["last_price"])
+                    self.assertGreater(p["last_price"], 0.0)
+                self.assertEqual(len(host_calls["query2.finance.yahoo.com"]), 1)
+                self.assertEqual(len(host_calls["query1.finance.yahoo.com"]), 1)
+
+                st_aud, raw_aud = self._http_get(bound_port, "/api/audit")
+                self.assertEqual(st_aud, 200)
+                audit_lines = raw_aud.decode("utf-8").splitlines()
+                sec4_idx = audit_lines.index("4/6 MATRIZ 5 PILARES A1_4P_TSMOM_RP")
+                self.assertEqual(
+                    audit_lines[sec4_idx + 2],
+                    "Data Source    : DISK_CACHE | LastBar=2026-11-30 | "
+                    "Cooldown429=query2.finance.yahoo.com,query1.finance.yahoo.com",
+                )
+
+                # Subsequent queries (warm RAM and even post-RAM-clear) must not hit cooled-down hosts
+                st2, _ = self._http_get(bound_port, "/api/state")
+                self.assertEqual(st2, 200)
+                with server.service._lock:
+                    server.service._yahoo_cache.clear()
+                st3, raw3 = self._http_get(bound_port, "/api/state")
+                self.assertEqual(st3, 200)
+                self.assertEqual(json.loads(raw3.decode("utf-8"))["market_data"]["source"], "DISK_CACHE")
+                self.assertEqual(len(host_calls["query2.finance.yahoo.com"]), 1)
+                self.assertEqual(len(host_calls["query1.finance.yahoo.com"]), 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+            self.assertEqual(self._snapshot_dir(cache_dir), before_snap)
+
+    def test_concurrent_yahoo_requests_are_serialized_without_burst(self) -> None:
+        """5 concurrent cold-cache fetches must serialize with max_in_flight == 1."""
+        web = _import_web()
+        tickers = ("VOO", "TLT", "GLDM", "IBIT", "SGOV")
+        dates = _make_weekdays_ending(dt.date(2026, 11, 30), 265)
+        payloads = {
+            sym: _bars_to_yahoo_v8_json(
+                sym,
+                _generate_synthetic_bars(
+                    dates,
+                    start_price=100.0 + i * 10.0,
+                    daily_drift=0.0004,
+                    daily_vol=0.008,
+                    seed=800 + i,
+                ),
+            )
+            for i, sym in enumerate(tickers)
+        }
+
+        with tempfile.TemporaryDirectory(prefix="vortex_serial_qa_") as tmpdir:
+            run_path = pathlib.Path(tmpdir)
+            cache_dir = run_path / "data_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+
+            svc = web.ReadOnlyObservatoryService(
+                run_path,
+                no_network=False,
+                yahoo_seq_pacing_secs=0.0,
+            )
+
+            counter_lock = threading.Lock()
+            in_flight = 0
+            max_in_flight = 0
+            total_calls = 0
+
+            def fake_http_get_json(
+                url: str,
+                headers: dict[str, str],
+                timeout: float = 8.0,
+            ) -> Any:
+                nonlocal in_flight, max_in_flight, total_calls
+                parsed = urllib.parse.urlsplit(url)
+                sym = urllib.parse.unquote(parsed.path.rsplit("/", 1)[-1]).upper()
+                with counter_lock:
+                    in_flight += 1
+                    total_calls += 1
+                    if in_flight > max_in_flight:
+                        max_in_flight = in_flight
+                try:
+                    time.sleep(0.03)
+                    return payloads[sym]
+                finally:
+                    with counter_lock:
+                        in_flight -= 1
+
+            svc._http_get_json = fake_http_get_json  # type: ignore[method-assign]
+
+            # 1. Five distinct symbols launched simultaneously -> max_in_flight == 1, 5 calls
+            barrier_5 = threading.Barrier(len(tickers))
+            results: list[tuple[str, dict[str, Any] | None, str | None]] = []
+            res_lock = threading.Lock()
+
+            def worker(sym: str) -> None:
+                barrier_5.wait(timeout=5.0)
+                series, err = svc._load_market_series(sym, cache_dir, [])
+                with res_lock:
+                    results.append((sym, series, err))
+
+            threads = [threading.Thread(target=worker, args=(s,)) for s in tickers]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+
+            self.assertEqual(len(results), 5)
+            self.assertEqual(max_in_flight, 1)
+            self.assertEqual(total_calls, 5)
+            for _sym, ser, err in results:
+                self.assertIsNone(err)
+                assert ser is not None
+                self.assertEqual(ser["source"], "YAHOO_Q2")
+
+            # 2. Five threads concurrently requesting the SAME symbol on cold RAM cache -> 1 fetch
+            with svc._lock:
+                svc._yahoo_cache.clear()
+            same_results: list[tuple[dict[str, Any] | None, str | None]] = []
+            barrier_same = threading.Barrier(5)
+
+            def same_worker() -> None:
+                barrier_same.wait(timeout=5.0)
+                series, err = svc._load_market_series("VOO", cache_dir, [])
+                with res_lock:
+                    same_results.append((series, err))
+
+            same_threads = [threading.Thread(target=same_worker) for _ in range(5)]
+            for t in same_threads:
+                t.start()
+            for t in same_threads:
+                t.join(timeout=10.0)
+
+            self.assertEqual(len(same_results), 5)
+            self.assertEqual(max_in_flight, 1)
+            self.assertEqual(total_calls, 6)
+            for ser, err in same_results:
+                self.assertIsNone(err)
+                assert ser is not None
+                self.assertEqual(ser["source"], "YAHOO_Q2")
+
+            # 3. Verify courtesy sequential pacing enforces inter-request gap when > 0
+            with svc._lock:
+                svc._yahoo_cache.clear()
+            svc._yahoo_seq_pacing_secs = 0.05
+            svc._yahoo_last_req_mono = 0.0
+            t0 = time.monotonic()
+            svc._load_market_series("VOO", cache_dir, [])
+            svc._load_market_series("TLT", cache_dir, [])
+            elapsed = time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 0.045)
 
 
 # ---------------------------------------------------------------------------
